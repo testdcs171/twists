@@ -1,0 +1,417 @@
+include "parser.kl";
+
+type TypeError
+  = TypeError String;
+
+type TypeEnv
+  = TypeEnv (Dict String Type) (Option TypeEnv);
+
+let bind_type_result res next =
+  match res {
+    Err err => Err err;
+    Ok val => next val;
+  };
+
+let empty_type_env: TypeEnv =
+  TypeEnv (dict_empty str_compare) None;
+
+let enter_scope (env: TypeEnv): TypeEnv =
+  TypeEnv (dict_empty str_compare) (Some env);
+
+let add_type (name: String) (typ: Type) (env: TypeEnv): TypeEnv =
+  match env {
+    TypeEnv entries parent_env => TypeEnv (dict_insert name typ entries) parent_env;
+  };
+
+letrec lookup_type (name: String) (env: TypeEnv): Option Type =
+  match env {
+    TypeEnv entries parent_env =>
+      match dict_get name entries {
+        Some typ => Some typ;
+        None =>
+          match parent_env {
+            Some outer_env => lookup_type name outer_env;
+            None => None;
+          };
+      };
+  };
+
+let declared (name: String) (env: TypeEnv): Bool =
+  match env {
+    TypeEnv entries _ =>
+      match dict_get name entries {
+        Some _ => true;
+        None => false;
+      };
+  };
+
+let primitive (typ: Type): Bool =
+  match typ {
+    NumType => true;
+    BoolType => true;
+    StrType => true;
+    NullType => true;
+    _ => false;
+  };
+
+letrec typefield_find (name: String) (fields: [TypeField]): Option Type =
+  match fields {
+    [] => None;
+    TypeField field_name field_type :: rest =>
+      if name == field_name then
+        Some field_type
+      else
+        typefield_find name rest;
+  };
+
+letrec eq_type (left: Type) (right: Type): Bool =
+  match left {
+    NumType => right == NumType;
+    BoolType => right == BoolType;
+    StrType => right == StrType;
+    NullType => right == NullType;
+    FunctType left_param left_ret =>
+      match right {
+        FunctType right_param right_ret =>
+          letrec param_compared xs ys =
+            match xs {
+              [] =>
+                match ys {
+                  [] => true;
+                  _ => false;
+                };
+              x :: rest =>
+                match ys {
+                  [] => false;
+                  y :: rem => eq_type x y && param_compared rest rem;
+                };
+            } in
+          param_compared left_param right_param && eq_type left_ret right_ret;
+        _ => false;
+      };
+
+    RecType left_fields =>
+      match right {
+        RecType right_fields =>
+          letrec field_check rem =
+            match rem {
+              [] => true;
+              TypeField name typ :: rest =>
+                match typefield_find name right_fields {
+                  None => false;
+                  Some other => eq_type typ other && field_check rest;
+                };
+            } in
+          letrec field_count fields =
+            match fields {
+              [] => 0;
+              _ :: rest => 1 + field_count rest;
+            } in
+          field_count left_fields == field_count right_fields && field_check left_fields;
+        _ => false;
+      };
+  };
+
+let unary_check (op: UnaryOp) (typ: Type): Result Type TypeError =
+  match op {
+    NegOp =>
+      if typ == NumType then
+        Ok NumType
+      else
+        Err (TypeError "Unary minus requires a number");
+    NotOp =>
+      if typ == BoolType then
+        Ok BoolType
+      else
+        Err (TypeError "Logical not requires a bool");
+  };
+
+let binary_check (op: BinaryOp) (left: Type) (right: Type): Result Type TypeError =
+  let check_operands typ res message =
+    if left == typ && right == typ then Ok res
+    else Err (TypeError message) in
+  match op {
+    AddOp =>
+      if left == NumType && right == NumType then
+        Ok NumType
+      else if left == StrType && right == StrType then
+        Ok StrType
+      else
+        Err (TypeError "Addition requires 2 numbers or 2 strings");
+    SubOp => check_operands NumType NumType "Subtraction requires numbers";
+    MulOp => check_operands NumType NumType "Multiplication requires numbers";
+    DivOp => check_operands NumType NumType "Division requires numbers";
+    LessOp => check_operands NumType BoolType "Comparison requires numbers";
+    LessOrEqOp => check_operands NumType BoolType "Comparison requires numbers";
+    GreaterOp => check_operands NumType BoolType "Comparison requires numbers";
+    GreaterOrEqOp => check_operands NumType BoolType "Comparison requires numbers";
+    EqOp =>
+      if primitive left && eq_type left right then
+        Ok BoolType
+      else
+        Err (TypeError "Equality requires matching primitive types");
+    NotEqOp =>
+      if primitive left && eq_type left right then
+        Ok BoolType
+      else
+        Err (TypeError "Inequality requires matching primitive types");
+    AndOp => check_operands BoolType BoolType "Logical and requires bools";
+    OrOp => check_operands BoolType BoolType "Logical or requires bools";
+  };
+
+letrec contains_name (name: String) (names: [String]): Bool =
+  match names {
+    [] => false;
+    first :: rest =>
+      if first == name then
+        true
+      else
+        contains_name name rest;
+  };
+
+letrec has_dupes (names: [String]) (seen: [String]): Bool =
+  match names {
+    [] => false;
+    first :: rest =>
+      if contains_name first seen then
+        true
+      else
+        has_dupes rest (first :: seen);
+  };
+
+letrec param_names (params: [Parameter]): [String] =
+  match params {
+    [] => [];
+    Parameter name _ :: rest => name :: param_names rest;
+  };
+
+letrec param_types (params: [Parameter]): [Type] =
+  match params {
+    [] => [];
+    Parameter _ typ :: rest => typ :: param_types rest;
+  };
+
+letrec rec_fieldnames (fields: [RecField]): [String] =
+  match fields {
+    [] => [];
+    RecField name _ :: rest => name :: rec_fieldnames rest;
+  };
+
+letrec type_fieldnames (fields: [TypeField]): [String] =
+  match fields {
+    [] => [];
+    TypeField name _ :: rest => name :: type_fieldnames rest;
+  };
+
+letrec valid_type (typ: Type): Bool =
+  match typ {
+    NumType => true;
+    BoolType => true;
+    StrType => true;
+    NullType => true;
+    FunctType params res =>
+      letrec check_params rem =
+        match rem {
+          [] => true;
+          first :: rest => valid_type first && check_params rest;
+        } in
+      check_params params && valid_type res;
+    RecType fields =>
+      if has_dupes (type_fieldnames fields) [] then
+        false
+      else
+        letrec field_check rem =
+          match rem {
+            [] => true;
+            TypeField _ field_type :: rest => valid_type field_type && field_check rest;
+          } in
+        field_check fields;
+  };
+
+letrec valid_types (types: [Type]): Bool =
+  match types {
+    [] => true;
+    first :: rest => valid_type first && valid_types rest;
+  };
+
+letrec bind_params (params: [Parameter]) (env: TypeEnv): TypeEnv =
+  match params {
+    [] => env;
+    Parameter name typ :: rest => bind_params rest (add_type name typ env);
+  };
+
+letrec same_typelists (left: [Type]) (right: [Type]): Bool =
+  match left {
+    [] =>
+      match right {
+        [] => true;
+        _ => false;
+      };
+    first :: rest =>
+      match right {
+        [] => false;
+        other :: others =>
+          eq_type first other && same_typelists rest others;
+      };
+  };
+
+letrec checkExpr (expr: Expr) (env: TypeEnv): Result Type TypeError =
+  letrec check_args (args: [Expr]) (ans: [Type]) (env: TypeEnv): Result Unit TypeError =
+    match args {
+      [] =>
+        match ans {
+          [] => Ok unit;
+          _ => Err (TypeError "Too little function args");
+        };
+
+      first :: rest =>
+        match ans {
+          [] => Err (TypeError "Too many function args");
+          exp_type1 :: rem =>
+            bind_type_result (checkExpr first env) (fn actual_type =>
+              if eq_type actual_type exp_type1 then
+                check_args rest rem env
+              else
+                Err (TypeError "Mismatch of function argument type"));
+        };
+    } in
+
+  letrec check_recfields (fields: [RecField]) (env: TypeEnv): Result [TypeField] TypeError =
+    match fields {
+      [] => Ok [];
+      RecField name expr :: rest =>
+        bind_type_result (checkExpr expr env) (fn typ =>
+          bind_type_result (check_recfields rest env) (fn rem => Ok (TypeField name typ :: rem)));
+    } in
+
+  match expr {
+    NumbLiteral _ => Ok NumType;
+    BoolLiteral _ => Ok BoolType;
+    StrLiteral _ => Ok StrType;
+    NullLiteral => Ok NullType;
+    Var name =>
+      match lookup_type name env {
+        Some typ => Ok typ;
+        None => Err (TypeError "Variable is undefined");
+      };
+    Assignment name val =>
+      match lookup_type name env {
+        None => Err (TypeError "Undefined variable assignment");
+        Some ans =>
+          bind_type_result (checkExpr val env) (fn actual =>
+            if eq_type ans actual then
+              Ok ans
+            else
+              Err (TypeError "Mismatched assignment type"));
+      };
+    UnaryExpr op operand =>
+      bind_type_result (checkExpr operand env) (fn op_type => unary_check op op_type);
+    BinExpr op left right =>
+      bind_type_result (checkExpr left env) (fn left_type =>
+        bind_type_result (checkExpr right env) (fn right_type =>
+          binary_check op left_type right_type));
+          
+    ArrowFunc params ret_type body =>
+      if has_dupes (param_names params) [] then
+        Err (TypeError "Function parameter duplicated")
+      else if valid_types (param_types params) == false then
+        Err (TypeError "Invalid: Parameter type")
+      else if valid_type ret_type == false then
+        Err (TypeError "Invalid: Return type")
+      else
+        let func_env =
+          bind_params params (enter_scope env) in
+        bind_type_result (checkExpr body func_env) (fn real_ret =>
+          if eq_type real_ret ret_type then
+            Ok (FunctType (param_types params) ret_type)
+          else
+            Err (TypeError "Mismatched function return type"));
+
+    FuncCall callee args =>
+      bind_type_result (checkExpr callee env) (fn callee_type =>
+        match callee_type {
+          FunctType exp_type2 ret_type =>
+            bind_type_result (check_args args exp_type2 env) (fn ignored => Ok ret_type);
+          _ => Err (TypeError "Attempted to call a non-function");
+        });
+
+    RecLiteral fields =>
+      if has_dupes (rec_fieldnames fields) [] then
+        Err (TypeError "Record field duplicated")
+      else
+        bind_type_result (check_recfields fields env) (fn field_types => Ok (RecType field_types));
+
+    FieldAccess object field_name =>
+      bind_type_result (checkExpr object env) (fn obj_type =>
+        match obj_type {
+          RecType fields =>
+            match typefield_find field_name fields {
+              Some field_type => Ok field_type;
+              None => Err (TypeError "Unknown record field");
+            };
+          _ => Err (TypeError "Field access requires record");
+        });
+  };
+
+letrec checkStmt (stmt: Stmt) (env: TypeEnv): Result TypeEnv TypeError =
+  letrec check_blockstmts (stmts: [Stmt]) (env: TypeEnv): Result TypeEnv TypeError =
+    match stmts {
+      [] => Ok env;
+      first :: rest =>
+        bind_type_result (checkStmt first env) (fn next_env => check_blockstmts rest next_env);
+    } in
+
+  match stmt {
+    LetStmt name annotate val =>
+      if declared name env then
+        Err (TypeError "Duplicate variable in same scope")
+      else
+        bind_type_result (checkExpr val env) (fn actual_type =>
+          match annotate {
+            None => Ok (add_type name actual_type env);
+            Some exp_type1 =>
+              if valid_type exp_type1 == false then
+                Err (TypeError "Invalid type annotation")
+              else if eq_type exp_type1 actual_type then
+                Ok (add_type name exp_type1 env)
+              else
+                Err (TypeError "Variable annotation mismatch");
+          });
+
+    ExprStmt expr =>
+      bind_type_result (checkExpr expr env) (fn ignored => Ok env);
+
+    BlockStmt stmts =>
+      bind_type_result (check_blockstmts stmts (enter_scope env)) (fn ignored => Ok env);
+
+    IfStmt cond then_blk else_blk =>
+      bind_type_result (checkExpr cond env) (fn cond_type =>
+        if cond_type != BoolType then
+          Err (TypeError "If condition must be a bool")
+        else
+          bind_type_result (checkStmt then_blk env) (fn ignored =>
+            match else_blk {
+              None => Ok env;
+              Some other =>
+                bind_type_result (checkStmt other env) (fn ignored => Ok env);
+            }));
+    WhileStmt cond body =>
+      bind_type_result (checkExpr cond env) (fn cond_type =>
+        if cond_type != BoolType then
+          Err (TypeError "While condition must be a bool")
+        else
+          bind_type_result (checkStmt body env) (fn ignored => Ok env));
+  };
+
+letrec check_stmts (stmts: [Stmt]) (env: TypeEnv): Result TypeEnv TypeError =
+  match stmts {
+    [] => Ok env;
+    first :: rest =>
+      bind_type_result (checkStmt first env) (fn next_env => check_stmts rest next_env);
+  };
+
+let checkProgram (prog: Program): Result Unit TypeError =
+  match prog {
+    Program stmts =>
+      bind_type_result (check_stmts stmts empty_type_env) (fn ignored => Ok unit);
+  };

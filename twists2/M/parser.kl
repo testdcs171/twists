@@ -1,0 +1,805 @@
+include "syntax.kl";
+
+type ParseError
+  = ParseError String String;
+
+type ParseRes a
+  = ParseSuccess a String
+  | ParseFailure ParseError;
+
+let char_parser (ans: String) (given: String): ParseRes String =
+  if str_len given == 0 then
+    ParseFailure (ParseError "Unexpected end of input" given)
+  else
+    let first = str_slice given 0 1 in
+    if first == ans then
+      ParseSuccess first (str_slice given 1 (str_len given))
+    else
+      ParseFailure (ParseError "Unexpected character" given);
+
+let lit_parser (ans: String) (given: String): ParseRes String =
+  let n = str_len ans in
+  if str_len given < n then
+    ParseFailure (ParseError "Unexpected end of input" given)
+  else
+    if str_slice given 0 n == ans then
+      ParseSuccess ans (str_slice given n (str_len given))
+    else
+      ParseFailure (ParseError "Unexpected text" given);
+
+let bindParser (res: ParseRes a) (next: a -> String -> ParseRes b): ParseRes b =
+  match res {
+    ParseFailure err =>
+      ParseFailure err;
+    ParseSuccess val rest =>
+      next val rest;
+  };
+
+let orParser (first: ParseRes a) (sec: ParseRes a): ParseRes a =
+  match first {
+    ParseSuccess val rest =>
+      ParseSuccess val rest;
+    ParseFailure _ =>
+      sec;
+  };
+
+let optionalParser (parser: String -> ParseRes a) (given: String): ParseRes (Option a) =
+  match parser given {
+    ParseSuccess val rest =>
+      ParseSuccess (Some val) rest;
+    ParseFailure _ =>
+      ParseSuccess None given;
+  };
+
+let ws_parser (given: String): ParseRes String =
+  if str_len given == 0 then
+    ParseFailure (ParseError "Unexpected end of input" given)
+  else
+    let first = str_slice given 0 1 in
+    if first == " " || first == "\t" || first == "\n" || first == "\r" then
+      ParseSuccess first (str_slice given 1 (str_len given))
+    else
+      ParseFailure (ParseError "Expected whitespace" given);
+
+let eofParser (given: String): ParseRes String =
+  if str_len given == 0 then
+    ParseSuccess "" given
+  else
+    ParseFailure (ParseError "Expected end of input" given);
+
+let isLetter (c: String): Bool =
+  if str_len c != 1 then
+    false
+  else
+    let n = str_ord c in
+    (n >= 65 && n <= 90) || (n >= 97 && n <= 122);
+
+let isDigit (c: String): Bool =
+  if str_len c != 1 then
+    false
+  else
+    let n = str_ord c in
+    n >= 48 && n <= 57;
+
+let isIdentifierStart (c: String): Bool =
+  isLetter c || c == "_";
+
+let isIdentifierPart (c: String): Bool =
+  isIdentifierStart c || isDigit c;
+
+let identifierStartParser (given: String): ParseRes String =
+  if str_len given == 0 then
+    ParseFailure (ParseError "Expected identifier" given)
+  else
+    let first = str_slice given 0 1 in
+    if isIdentifierStart first then
+      ParseSuccess first (str_slice given 1 (str_len given))
+    else
+      ParseFailure (ParseError "Invalid identifier start" given);
+
+letrec manyParser parser given =
+  match parser given {
+    ParseSuccess val rest =>
+      if str_len rest == str_len given then
+        ParseSuccess [] given
+      else
+      match manyParser parser rest {
+        ParseSuccess values rem =>
+          ParseSuccess (val :: values) rem;
+        ParseFailure _ =>
+          ParseSuccess [val] rest;
+      };
+    ParseFailure _ =>
+      ParseSuccess [] given;
+  };
+
+let identifierPartParser (given: String): ParseRes String =
+  if str_len given == 0 then
+    ParseFailure (ParseError "Expected identifier character" given)
+  else
+    let first = str_slice given 0 1 in
+    if isIdentifierPart first then
+      ParseSuccess first (str_slice given 1 (str_len given))
+    else
+      ParseFailure (ParseError "Invalid identifier character" given);
+
+letrec joinStrings parts =
+  match parts {
+    [] => "";
+    first :: rest =>
+      str_concat first (joinStrings rest);
+  };
+
+let id_parser (given: String): ParseRes String =
+  bindParser (identifierStartParser given) (fn first => fn rest =>
+    bindParser (manyParser identifierPartParser rest) (fn parts => fn rem =>
+      ParseSuccess (str_concat first (joinStrings parts)) rem));
+
+let digit_parser (given: String): ParseRes String =
+  if str_len given == 0 then
+    ParseFailure (ParseError "Expected digit" given)
+  else
+    let first = str_slice given 0 1 in
+    if isDigit first then
+      ParseSuccess first (str_slice given 1 (str_len given))
+    else
+      ParseFailure (ParseError "Invalid digit" given);
+
+letrec significantWhole (text: String): String =
+  if str_len text == 0 then
+    text
+  else if str_slice text 0 1 == "0" then
+    significantWhole (str_slice text 1 (str_len text))
+  else
+    text;
+
+letrec digitsBelow (left: String) (right: String): Bool =
+  if str_len left == 0 then
+    false
+  else
+    let a = str_ord (str_slice left 0 1) in
+    let b = str_ord (str_slice right 0 1) in
+    if a < b then true
+    else if a > b then false
+    else digitsBelow (str_slice left 1 (str_len left)) (str_slice right 1 (str_len right));
+
+let finiteNumberParser (whole: String) (text: String) (given: String) (rest: String): ParseRes Expr =
+  let digits = significantWhole whole in
+  let limit = "179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792" in
+  if str_len digits > str_len limit then
+    ParseFailure (ParseError "Non-finite number literal" given)
+  else if str_len digits == str_len limit && (digitsBelow digits limit == false) then
+    ParseFailure (ParseError "Non-finite number literal" given)
+  else
+    ParseSuccess (NumbLiteral (string_to_float text)) rest;
+
+let num_parser (given: String): ParseRes Expr =
+  bindParser (digit_parser given) (fn first => fn rest =>
+    bindParser (manyParser digit_parser rest) (fn digits => fn rem =>
+      let whole = str_concat first (joinStrings digits) in
+      match char_parser "." rem {
+        ParseSuccess _ afterDot =>
+          match digit_parser afterDot {
+            ParseFailure _ =>
+              ParseFailure (ParseError "Expected digit after decimal point" afterDot);
+            ParseSuccess dec_first dec_rest =>
+              bindParser (manyParser digit_parser dec_rest) (fn dec_digits => fn finalRest =>
+                let num_text =
+                  str_concat (str_concat whole ".") (str_concat dec_first (joinStrings dec_digits)) in
+                finiteNumberParser whole num_text given finalRest);
+          };
+        ParseFailure _ =>
+          finiteNumberParser whole (str_concat whole ".0") given rem;
+      }));
+
+let marked_reserved (name: String): Bool =
+  name == "let" || name == "if" || name == "else" || name == "while" || name == "true" || name == "false" || name == "null" || name == "number" || name == "boolean" || name == "string";
+
+let validIdentifierParser (given: String): ParseRes String =
+  bindParser (id_parser given) (fn name => fn rest =>
+    if marked_reserved name then
+      ParseFailure (ParseError "Reserved word cannot be an identifier" rest)
+    else
+      ParseSuccess name rest);
+
+letrec skip_comment (given: String): String =
+  if str_len given == 0 then
+    given
+  else
+    let first = str_slice given 0 1 in
+    if first == "\n" || first == "\r" then
+      given
+    else
+      skip_comment (str_slice given 1 (str_len given));
+
+letrec skip_space (given: String): String =
+  match ws_parser given {
+    ParseSuccess _ rest =>
+      skip_space rest;
+    ParseFailure _ =>
+      match lit_parser "//" given {
+        ParseSuccess _ rest =>
+          skip_space (skip_comment rest);
+        ParseFailure _ =>
+          given;
+      };
+  };
+
+let keywordParser (word: String) (given: String): ParseRes String =
+  bindParser (lit_parser word given) (fn val => fn rest =>
+    if str_len rest == 0 then
+      ParseSuccess val rest
+    else
+      let next = str_slice rest 0 1 in
+      if isIdentifierPart next then
+        ParseFailure (ParseError "Expected keyword boundary" rest)
+      else
+        ParseSuccess val rest);
+
+let tokenParser (parser: String -> ParseRes a) (given: String): ParseRes a =
+  bindParser (parser (skip_space given)) (fn val => fn rest =>
+    ParseSuccess val (skip_space rest));
+let symbolParser (symbol: String) (given: String): ParseRes String =
+  tokenParser (lit_parser symbol) given;
+let keywordTokenParser (word: String) (given: String): ParseRes String =
+  tokenParser (keywordParser word) given;
+let identifierTokenParser (given: String): ParseRes String =
+  tokenParser validIdentifierParser given;
+let numberTokenParser (given: String): ParseRes Expr =
+  tokenParser num_parser given;
+  
+let decodeEscape (c: String): Option String =
+  if c == "\"" then
+    Some "\""
+  else if c == "\\" then
+    Some "\\"
+  else if c == "n" then
+    Some "\n"
+  else if c == "r" then
+    Some "\r"
+  else if c == "t" then
+    Some "\t"
+  else
+    None;
+
+letrec parseStringContents (given: String) (acc: String): ParseRes String =
+  if str_len given == 0 then
+    ParseFailure (ParseError "String didn't terminate" given)
+  else
+    let first = str_slice given 0 1 in
+    let rest = str_slice given 1 (str_len given) in
+    if first == "\"" then
+      ParseSuccess acc rest
+    else if first == "\n" || first == "\r" then
+      ParseFailure (ParseError "Newline in string didn't escape" given)
+    else if first == "\\" then
+      if str_len rest == 0 then
+        ParseFailure (ParseError "String escape didn't terminated" given)
+      else
+        let esc = str_slice rest 0 1 in
+        match decodeEscape esc {
+          None =>
+            ParseFailure (ParseError "Invalid: string escape" rest);
+          Some decoded =>
+            parseStringContents (str_slice rest 1 (str_len rest)) (str_concat acc decoded);
+        }
+    else
+      parseStringContents rest (str_concat acc first);
+
+let str_parser (given: String): ParseRes Expr =
+  bindParser (char_parser "\"" given) (fn _ => fn rest =>
+    bindParser (parseStringContents rest "") (fn val => fn rem =>
+      ParseSuccess (StrLiteral val) rem));
+
+let stringTokenParser (given: String): ParseRes Expr =
+  tokenParser str_parser given;
+
+let bool_parser (given: String): ParseRes Expr =
+  match keywordParser "true" given {
+    ParseSuccess _ rest =>
+      ParseSuccess (BoolLiteral true) rest;
+    ParseFailure _ =>
+      bindParser (keywordParser "false" given) (fn _ => fn rest =>
+        ParseSuccess (BoolLiteral false) rest);
+  };
+
+let null_parser (given: String): ParseRes Expr =
+  bindParser (keywordParser "null" given) (fn _ => fn rest =>
+    ParseSuccess NullLiteral rest);
+
+let booleanTokenParser (given: String): ParseRes Expr =
+  tokenParser bool_parser given;
+
+let nullTokenParser (given: String): ParseRes Expr =
+  tokenParser null_parser given;
+
+letrec appendList xs ys =
+  match xs {
+    [] =>
+      ys;
+    first :: rest =>
+      first :: appendList rest ys;
+  };
+
+let binOpAt (level: Int) (given: String): ParseRes BinaryOp =
+  let rest = skip_space given in
+  if level == 0 then
+    match lit_parser "||" rest {
+      ParseSuccess _ rem => ParseSuccess OrOp (skip_space rem);
+      ParseFailure err => ParseFailure err;
+    }
+  else if level == 1 then
+    match lit_parser "&&" rest {
+      ParseSuccess _ rem => ParseSuccess AndOp (skip_space rem);
+      ParseFailure err => ParseFailure err;
+    }
+  else if level == 2 then
+    match lit_parser "===" rest {
+      ParseSuccess _ rem => ParseSuccess EqOp (skip_space rem);
+      ParseFailure _ =>
+        match lit_parser "!==" rest {
+          ParseSuccess _ rem => ParseSuccess NotEqOp (skip_space rem);
+          ParseFailure err => ParseFailure err;
+        };
+    }
+  else if level == 3 then
+    match lit_parser "<=" rest {
+      ParseSuccess _ rem => ParseSuccess LessOrEqOp (skip_space rem);
+      ParseFailure _ =>
+        match lit_parser ">=" rest {
+          ParseSuccess _ rem => ParseSuccess GreaterOrEqOp (skip_space rem);
+          ParseFailure _ =>
+            match lit_parser "<" rest {
+              ParseSuccess _ rem => ParseSuccess LessOp (skip_space rem);
+              ParseFailure _ =>
+                match lit_parser ">" rest {
+                  ParseSuccess _ rem => ParseSuccess GreaterOp (skip_space rem);
+                  ParseFailure err => ParseFailure err;
+                };
+            };
+        };
+    }
+  else if level == 4 then
+    match lit_parser "+" rest {
+      ParseSuccess _ rem => ParseSuccess AddOp (skip_space rem);
+      ParseFailure _ =>
+        match lit_parser "-" rest {
+          ParseSuccess _ rem => ParseSuccess SubOp (skip_space rem);
+          ParseFailure err => ParseFailure err;
+        };
+    }
+  else
+    match lit_parser "*" rest {
+      ParseSuccess _ rem => ParseSuccess MulOp (skip_space rem);
+      ParseFailure _ =>
+        match lit_parser "/" rest {
+          ParseSuccess _ rem => ParseSuccess DivOp (skip_space rem);
+          ParseFailure err => ParseFailure err;
+        };
+    };
+
+let primaryLiteralParser (given: String): ParseRes Expr =
+  let rest = skip_space given in
+  match num_parser rest {
+    ParseSuccess val rem =>
+      ParseSuccess val (skip_space rem);
+    ParseFailure _ =>
+      match str_parser rest {
+        ParseSuccess val rem =>
+          ParseSuccess val (skip_space rem);
+        ParseFailure _ =>
+          match bool_parser rest {
+            ParseSuccess val rem =>
+              ParseSuccess val (skip_space rem);
+            ParseFailure _ =>
+              match null_parser rest {
+                ParseSuccess val rem =>
+                  ParseSuccess val (skip_space rem);
+                ParseFailure _ =>
+                  bindParser (validIdentifierParser rest) (fn name => fn rem =>
+                    ParseSuccess (Var name) (skip_space rem));
+              };
+          };
+      };
+  };
+
+
+let afterCommaParser (closing: String) (given: String): ParseRes String =
+  match symbolParser closing given {
+    ParseSuccess _ _ => ParseFailure (ParseError "Trailing comma" given);
+    ParseFailure _ => ParseSuccess "" given;
+  };
+
+letrec containsName (name: String) (names: [String]): Bool =
+  match names {
+    [] => false;
+    first :: rest => if first == name then true else containsName name rest;
+  };
+
+letrec parseTypeMode (mode: Int) (fields: [TypeField]) (types: [Type]) (names: [String]) (given: String): ParseRes Type =
+  if mode == 1 then
+    match symbolParser "}" given {
+      ParseSuccess _ rest =>
+        ParseSuccess (RecType fields) rest;
+      ParseFailure _ =>
+        bindParser (identifierTokenParser given) (fn name => fn rest =>
+          bindParser (symbolParser ":" rest) (fn _ => fn afterColon =>
+            bindParser (parseTypeMode 0 [] [] [] afterColon) (fn fieldType => fn rem =>
+              let new_field =
+                appendList fields [TypeField name fieldType] in
+              match symbolParser ";" rem {
+                ParseSuccess _ afterSemi =>
+                  parseTypeMode 1 new_field [] [] afterSemi;
+                ParseFailure _ =>
+                  bindParser (symbolParser "}" rem) (fn _ => fn finalRest =>
+                    ParseSuccess (RecType new_field) finalRest);
+              })));
+    }
+  else if mode == 2 then
+    match symbolParser ")" given {
+      ParseSuccess _ rest =>
+        bindParser (symbolParser "=>" rest) (fn _ => fn afterArrow =>
+          bindParser (parseTypeMode 0 [] [] [] afterArrow) (fn ret_type => fn rem =>
+            ParseSuccess (FunctType types ret_type) rem));
+      ParseFailure _ =>
+        bindParser (identifierTokenParser given) (fn name => fn rest =>
+          if containsName name names then
+            ParseFailure (ParseError "Duplicate function type parameter" given)
+          else
+          bindParser (symbolParser ":" rest) (fn _ => fn afterColon =>
+            bindParser (parseTypeMode 0 [] [] [] afterColon) (fn paramType => fn rem =>
+              let new_type = appendList types [paramType] in
+              match symbolParser "," rem {
+                ParseSuccess _ afterComma =>
+                  bindParser (afterCommaParser ")" afterComma) (fn _ => fn next =>
+                    parseTypeMode 2 [] new_type (name :: names) next);
+                ParseFailure _ =>
+                  bindParser (symbolParser ")" rem) (fn _ => fn afterParen =>
+                    bindParser (symbolParser "=>" afterParen) (fn _ => fn afterArrow =>
+                      bindParser (parseTypeMode 0 [] [] [] afterArrow) (fn ret_type => fn finalRest =>
+                        ParseSuccess
+                          (FunctType new_type ret_type) finalRest)));
+              })));
+    }
+  else
+    match keywordTokenParser "number" given {
+      ParseSuccess _ rest =>
+        ParseSuccess NumType rest;
+      ParseFailure _ =>
+        match keywordTokenParser "boolean" given {
+          ParseSuccess _ rest =>
+            ParseSuccess BoolType rest;
+          ParseFailure _ =>
+            match keywordTokenParser "string" given {
+              ParseSuccess _ rest =>
+                ParseSuccess StrType rest;
+              ParseFailure _ =>
+                match keywordTokenParser "null" given {
+                  ParseSuccess _ rest =>
+                    ParseSuccess NullType rest;
+                  ParseFailure _ =>
+                    match symbolParser "{" given {
+                      ParseSuccess _ rest =>
+                        parseTypeMode 1 [] [] [] rest;
+                      ParseFailure _ =>
+                        match symbolParser "(" given {
+                          ParseSuccess _ rest =>
+                            parseTypeMode 2 [] [] [] rest;
+                          ParseFailure _ =>
+                            ParseFailure (ParseError "Expected type" given);
+                        };
+                    };
+                };
+            };
+        };
+    };
+
+let typeParser (given: String): ParseRes Type =
+  parseTypeMode 0 [] [] [] (skip_space given);
+
+letrec func_params_parser (params: [Parameter]) (given: String): ParseRes [Parameter] =
+  match symbolParser ")" given {
+    ParseSuccess _ rest =>
+      ParseSuccess params rest;
+    ParseFailure _ =>
+      bindParser (identifierTokenParser given) (fn name => fn rest =>
+        bindParser (symbolParser ":" rest) (fn _ => fn afterColon =>
+          bindParser (typeParser afterColon) (fn paramType => fn rem =>
+            let new_param =
+              appendList params [Parameter name paramType] in
+            match symbolParser "," rem {
+              ParseSuccess _ afterComma =>
+                bindParser (afterCommaParser ")" afterComma) (fn _ => fn next =>
+                    func_params_parser new_param next);
+              ParseFailure _ =>
+                bindParser (symbolParser ")" rem) (fn _ => fn finalRest =>
+                  ParseSuccess new_param finalRest);
+            })));
+  };
+
+let assignmentSymbolParser (given: String): ParseRes String =
+  let rest = skip_space given in
+  bindParser (lit_parser "=" rest) (fn _ => fn rem =>
+    if str_len rem == 0 then
+      ParseSuccess "=" rem
+    else
+      let next = str_slice rem 0 1 in
+      if next == "=" || next == ">" then
+        ParseFailure (ParseError "Not an assignment operator" given)
+      else
+        ParseSuccess "=" (skip_space rem));
+
+letrec parseAdvanced (mode: Int) (level: Int) (left: Option Expr) (items: [Expr]) (fields: [RecField]) (params: [Parameter]) (given: String): ParseRes Expr =
+  if mode == 1 then
+    bindParser (symbolParser "{" given) (fn _ => fn rest =>
+      parseAdvanced 2 0 None [] [] [] rest)
+  else if mode == 2 then
+    match symbolParser "}" given {
+      ParseSuccess _ rest =>
+        ParseSuccess (RecLiteral fields) rest;
+      ParseFailure _ =>
+        bindParser (identifierTokenParser given) (fn name => fn rest =>
+          bindParser (symbolParser ":" rest) (fn _ => fn afterColon =>
+            bindParser (parseAdvanced 0 (-1) None [] [] [] afterColon) (fn val => fn rem =>
+              let new_field =
+                appendList fields [RecField name val] in
+              match symbolParser "," rem {
+                ParseSuccess _ afterComma =>
+                  bindParser (afterCommaParser "}" afterComma) (fn _ => fn next =>
+                    parseAdvanced 2 0 None [] new_field [] next);
+                ParseFailure _ =>
+                  bindParser (symbolParser "}" rem) (fn _ => fn finalRest =>
+                    ParseSuccess (RecLiteral new_field) finalRest);
+              })));
+    }
+  else if mode == 3 then
+    match symbolParser ")" given {
+      ParseSuccess _ rest =>
+        match left {
+          Some callee =>
+            ParseSuccess (FuncCall callee items) rest;
+          None =>
+            ParseFailure (ParseError "Missing callee" given);
+        };
+      ParseFailure _ =>
+        bindParser (parseAdvanced 0 (-1) None [] [] [] given) (fn arg => fn rem =>
+          let new_items = appendList items [arg] in
+          match symbolParser "," rem {
+            ParseSuccess _ afterComma =>
+              bindParser (afterCommaParser ")" afterComma) (fn _ => fn next =>
+                    parseAdvanced 3 0 left new_items [] [] next);
+            ParseFailure _ =>
+              bindParser (symbolParser ")" rem) (fn _ => fn finalRest =>
+                match left {
+                  Some callee =>
+                    ParseSuccess
+                      (FuncCall callee new_items)
+                      finalRest;
+                  None =>
+                    ParseFailure (ParseError "Missing callee" given);
+                });
+          });
+    }
+  else if mode == 4 then
+    match left {
+      None =>
+        ParseFailure (ParseError "Missing postfix expression" given);
+      Some expr =>
+        match symbolParser "(" given {
+          ParseSuccess _ rest =>
+            bindParser (parseAdvanced 3 0 (Some expr) [] [] [] rest) (fn res => fn rem =>
+              parseAdvanced 4 0 (Some res) [] [] [] rem);
+          ParseFailure _ =>
+            match symbolParser "." given {
+              ParseSuccess _ rest =>
+                bindParser (identifierTokenParser rest) (fn name => fn rem =>
+                  parseAdvanced 4 0 (Some (FieldAccess expr name)) [] [] [] rem);
+              ParseFailure _ =>
+                ParseSuccess expr given;
+            };
+        };
+    }
+  else if level == (-1) then
+    match identifierTokenParser given {
+      ParseSuccess name rest =>
+        match assignmentSymbolParser rest {
+          ParseSuccess _ afterEqual =>
+            bindParser (parseAdvanced 0 (-1) None [] [] [] afterEqual) (fn val => fn rem =>
+              ParseSuccess (Assignment name val) rem);
+          ParseFailure _ =>
+            parseAdvanced 0 0 None [] [] [] given;
+        };
+      ParseFailure _ =>
+        parseAdvanced 0 0 None [] [] [] given;
+    }
+  else if level == 7 then
+    match symbolParser "(" given {
+      ParseSuccess _ rest =>
+        match func_params_parser [] rest {
+          ParseSuccess arrowParams afterParams =>
+            match symbolParser ":" afterParams {
+              ParseSuccess _ afterColon =>
+                match typeParser afterColon {
+                  ParseSuccess ret_type afterType =>
+                    match symbolParser "=>" afterType {
+                      ParseSuccess _ afterArrow =>
+                        match symbolParser "{" afterArrow {
+                          ParseSuccess _ _ => ParseFailure (ParseError "Parenthesize record arrow body" afterArrow);
+                          ParseFailure _ =>
+                            bindParser (parseAdvanced 0 (-1) None [] [] [] afterArrow) (fn body => fn rem =>
+                              parseAdvanced 4 0 (Some (ArrowFunc arrowParams ret_type body)) [] [] [] rem);
+                        };
+                      ParseFailure _ =>
+                        bindParser (parseAdvanced 0 (-1) None [] [] [] rest) (fn expr => fn rem =>
+                          bindParser (symbolParser ")" rem) (fn _ => fn finalRest =>
+                            parseAdvanced 4 0 (Some expr) [] [] [] finalRest));
+                    };
+                  ParseFailure _ =>
+                    bindParser (parseAdvanced 0 (-1) None [] [] [] rest) (fn expr => fn rem =>
+                      bindParser (symbolParser ")" rem) (fn _ => fn finalRest =>
+                        parseAdvanced 4 0 (Some expr) [] [] [] finalRest));
+                };
+              ParseFailure _ =>
+                bindParser (parseAdvanced 0 (-1) None [] [] [] rest) (fn expr => fn rem =>
+                  bindParser (symbolParser ")" rem) (fn _ => fn finalRest =>
+                    parseAdvanced 4 0 (Some expr) [] [] [] finalRest));
+            };
+          ParseFailure _ =>
+            bindParser (parseAdvanced 0 (-1) None [] [] [] rest) (fn expr => fn rem =>
+              bindParser (symbolParser ")" rem) (fn _ => fn finalRest =>
+                parseAdvanced 4 0 (Some expr) [] [] [] finalRest));
+        };
+      ParseFailure _ =>
+        match symbolParser "{" given {
+          ParseSuccess _ _ =>
+            bindParser (parseAdvanced 1 0 None [] [] [] given) (fn expr => fn rem =>
+              parseAdvanced 4 0 (Some expr) [] [] [] rem);
+          ParseFailure _ =>
+            bindParser (primaryLiteralParser given) (fn expr => fn rem =>
+              parseAdvanced 4 0 (Some expr) [] [] [] rem);
+        };
+    }
+  else if level == 6 then
+    match symbolParser "!" given {
+      ParseSuccess _ rest =>
+        bindParser (parseAdvanced 0 6 None [] [] [] rest) (fn expr => fn rem =>
+          ParseSuccess (UnaryExpr NotOp expr) rem);
+      ParseFailure _ =>
+        match symbolParser "-" given {
+          ParseSuccess _ rest =>
+            bindParser (parseAdvanced 0 6 None [] [] [] rest) (fn expr => fn rem =>
+              ParseSuccess (UnaryExpr NegOp expr) rem);
+          ParseFailure _ =>
+            parseAdvanced 0 7 None [] [] [] given;
+        };
+    }
+  else
+    match left {
+      None =>
+        bindParser (parseAdvanced 0 (level + 1) None [] [] [] given) (fn expr => fn rem =>
+          parseAdvanced 0 level (Some expr) [] [] [] rem);
+      Some left_expr =>
+        match binOpAt level given {
+          ParseFailure _ =>
+            ParseSuccess left_expr given;
+          ParseSuccess op rest =>
+            bindParser (parseAdvanced 0 (level + 1) None [] [] [] rest) (fn right_expr => fn rem =>
+              parseAdvanced 0 level (Some (BinExpr op left_expr right_expr)) [] [] [] rem);
+        };
+    };
+
+let expressionParser (given: String): ParseRes Expr =
+  parseAdvanced 0 (-1) None [] [] [] (skip_space given);
+
+letrec stmt_mode_parser (mode: Int) (stmts: [Stmt]) (given: String): ParseRes Stmt =
+  if mode == 1 then
+    match symbolParser "}" given {
+      ParseSuccess _ rest =>
+        ParseSuccess (BlockStmt stmts) rest;
+      ParseFailure _ =>
+        bindParser (stmt_mode_parser 0 [] given) (fn stmt => fn rem =>
+          stmt_mode_parser 1 (appendList stmts [stmt]) rem);
+    }
+  else
+    match keywordTokenParser "let" given {
+      ParseSuccess _ rest =>
+        bindParser (identifierTokenParser rest) (fn name => fn afterName =>
+          match symbolParser ":" afterName {
+            ParseSuccess _ afterColon =>
+              bindParser (typeParser afterColon) (fn annotate => fn afterType =>
+                bindParser (assignmentSymbolParser afterType) (fn _ => fn afterEqual =>
+                  bindParser (expressionParser afterEqual) (fn expr => fn rem =>
+                    bindParser (symbolParser ";" rem) (fn _ => fn finalRest =>
+                      ParseSuccess
+                        (LetStmt name (Some annotate) expr)
+                        finalRest))));
+            ParseFailure _ =>
+              bindParser (assignmentSymbolParser afterName) (fn _ => fn afterEqual =>
+                bindParser (expressionParser afterEqual) (fn expr => fn rem =>
+                  bindParser (symbolParser ";" rem) (fn _ => fn finalRest =>
+                    ParseSuccess
+                      (LetStmt name None expr)
+                      finalRest)));
+          });
+      ParseFailure _ =>
+        match keywordTokenParser "if" given {
+          ParseSuccess _ rest =>
+            bindParser (symbolParser "(" rest) (fn _ => fn afterParen =>
+              bindParser (expressionParser afterParen) (fn condition => fn rem =>
+                bindParser (symbolParser ")" rem) (fn _ => fn afterCondition =>
+                  bindParser (symbolParser "{" afterCondition) (fn _ => fn afterBrace =>
+                    bindParser (stmt_mode_parser 1 [] afterBrace) (fn thenBlock => fn afterThen =>
+                      match keywordTokenParser "else" afterThen {
+                        ParseSuccess _ afterElse =>
+                          bindParser (symbolParser "{" afterElse) (fn _ => fn afterElseBrace =>
+                            match stmt_mode_parser
+                              1 [] afterElseBrace {
+                              ParseSuccess elseBlock finalRest =>
+                                ParseSuccess
+                                  (IfStmt condition thenBlock (Some elseBlock)) finalRest;
+                              ParseFailure err =>
+                                ParseFailure err;
+                            });
+                        ParseFailure _ =>
+                          ParseSuccess
+                            (IfStmt condition thenBlock None)
+                            afterThen;
+                      })))));
+          ParseFailure _ =>
+            match keywordTokenParser "while" given {
+              ParseSuccess _ rest =>
+                bindParser (symbolParser "(" rest) (fn _ => fn afterParen =>
+                  bindParser (expressionParser afterParen) (fn condition => fn rem =>
+                    bindParser (symbolParser ")" rem) (fn _ => fn afterCondition =>
+                      bindParser (symbolParser "{" afterCondition) (fn _ => fn afterBrace =>
+                        bindParser (stmt_mode_parser 1 [] afterBrace) (fn body => fn finalRest =>
+                          ParseSuccess
+                            (WhileStmt condition body)
+                            finalRest)))));
+              ParseFailure _ =>
+                match symbolParser "{" given {
+                  ParseSuccess _ rest =>
+                    stmt_mode_parser 1 [] rest;
+                  ParseFailure _ =>
+                    bindParser (expressionParser given) (fn expr => fn rem =>
+                      bindParser (symbolParser ";" rem) (fn _ => fn finalRest =>
+                        ParseSuccess (ExprStmt expr) finalRest));
+                };
+            };
+        };
+    };
+
+let statementParser (given: String): ParseRes Stmt =
+  stmt_mode_parser 0 [] (skip_space given);
+
+letrec stmt_prog_parser (stmts: [Stmt]) (given: String): ParseRes Program =
+  let rest = skip_space given in
+  match eofParser rest {
+    ParseSuccess _ _ =>
+      ParseSuccess (Program stmts) "";
+    ParseFailure _ =>
+      bindParser (statementParser rest) (fn stmt => fn rem =>
+        if str_len rem == str_len rest then
+          ParseFailure (ParseError "Statement has no input" rest)
+        else
+          stmt_prog_parser (appendList stmts [stmt]) rem);
+  };
+
+let parseProg (given: String): ParseRes Program =
+  stmt_prog_parser [] given;
+
+let parse_err_offset (src: String) (err: ParseError): Int =
+  match err {
+    ParseError _ rem =>
+      str_len src - str_len rem;
+  };
+
+let parse (src: String): Result Program ParseError =
+  match parseProg src {
+    ParseFailure err => Err err;
+    ParseSuccess prog rem =>
+      if str_len (skip_space rem) != 0 then
+        Err (ParseError "Unexpected input with trailing" (skip_space rem))
+      else
+        Ok prog;
+  };

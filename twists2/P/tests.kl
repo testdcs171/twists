@@ -1,0 +1,400 @@
+#I included the sample cases and some extra cases to test out possible edge cases
+include "minits.kl";
+let test_succeeded (src: String): Bool =
+  match run src {
+    Ok _ => true;
+    Err _ => false;
+  };
+let parsing_failed (src: String): Bool =
+  match run src {
+    Err (ParseErrRes _) => true;
+    _ => false;
+  };
+let type_failed (src: String): Bool =
+  match run src {
+    Err (TypeErrRes _) => true;
+    _ => false;
+  };
+let runtime_failed (src: String): Bool =
+  match run src {
+    Err (RuntimeErrRes _) => true;
+    _ => false;
+  };
+let global_num (src: String) (name: String) (ans: Float): Bool =
+  match run src {
+    Err _ => false;
+    Ok exec =>
+      match getGlobal exec name {
+        Some (NumVal actual) =>
+          (actual <. ans) == false && (actual >. ans) == false;
+        _ => false;
+      };
+  };
+let global_bool (src: String) (name: String) (ans: Bool): Bool =
+  match run src {
+    Err _ => false;
+    Ok exec =>
+      match getGlobal exec name {
+        Some (BoolVal correct) => correct == ans;
+        _ => false;
+      };
+  };
+let global_str (src: String) (name: String) (ans: String): Bool =
+  match run src {
+    Err _ => false;
+    Ok exec =>
+      match getGlobal exec name {
+        Some (StrVal correct) => correct == ans;
+        _ => false;
+      };
+  };
+let global_missing (src: String) (name: String): Bool =
+  match run src {
+    Err _ => false;
+    Ok exec =>
+      match getGlobal exec name {
+        None => true;
+        Some _ => false;
+      };
+  };
+let assertTest (name: String) (condition: Bool): IO Unit =
+  if condition then
+    outputLnIO (str_concat "Test successfully passed: " name)
+  else
+    do (bindIO) {
+      outputLnIO (str_concat "Test failed: " name);
+      exit 1
+    };
+    
+let main: IO Unit =
+  do (bindIO) {
+    #Test cases for literals 
+    assertTest "Empty program"
+      (test_succeeded "");
+    assertTest "Number"
+      (global_num "let x = 2.5;" "x" 2.5);
+    assertTest "Boolean"
+      (global_bool "let x = true;" "x" true);
+    assertTest "String"
+      (global_str "let x = \"hello\";" "x" "hello");
+    assertTest "Null literal and annotation"
+      (match run "let x: null = null;" { Ok exec => match getGlobal exec "x" { Some NullVal => true; _ => false; }; _ => false; });
+    #Test cases for arithmetic and precedence
+    assertTest "Basic math"
+      (global_num "let x = 2 + 3 * 4 - 8 / 2;" "x" 10.0);
+    assertTest "Parentheses"
+      (global_num "let x = (2 + 3) * 4;" "x" 20.0);
+    assertTest "Subtraction order"
+      (global_num "let x = 10 - 3 - 2;" "x" 5.0);
+    assertTest "Negative number"
+      (global_num "let x = -5;" "x" (-5.0));
+    assertTest "Joining strings"
+      (global_str "let x = \"Hello, \" + \"MiniTS\";" "x" "Hello, MiniTS");
+    #Test cases for comparisons and logical operators
+    assertTest "Comparing numbers"
+      (global_bool "let x = 2 < 3 && 3 <= 3 && 4 > 2 && 4 >= 4;" "x" true);
+    assertTest "Logical operators"
+      (global_bool "let x = !(true && false) || false;" "x" true);
+    assertTest "Equality"
+      (global_bool "let x = null === null && 1 !== 2;" "x" true);
+    assertTest "Primitive equality and inequality"
+      (global_bool "let x = true === true && false !== true && \"a\" === \"a\" && \"a\" !== \"b\" && 2 === 2 && !(null !== null);" "x" true);
+    #Test cases for variables and assignments 
+    assertTest "Variables"
+      (global_num "let x = 1; x = 7; let y = x;" "y" 7.0);
+    assertTest "Assignment"
+      (global_num "let x = 1; let y = (x = 4);" "y" 4.0);
+    assertTest "Multiple assignments"
+      (global_num "let a = 0; let b = 0; a = b = 7; let x = a + b;" "x" 14.0);
+    #Test cases for blocks and scope
+    assertTest "Updating outer variable"
+      (global_num "let x = 1; { x = 5; }" "x" 5.0);
+    assertTest "Local variable"
+      (global_missing "{ let hidden = 10; }" "hidden");
+    assertTest "Shadowing"
+      (global_num "let x = 1; { let x = 2; }" "x" 1.0);
+    assertTest "Using outer variable"
+      (global_num
+        "let x = 5; let result = 0; { let x = x + 1; result = x; }"
+        "result" 6.0);
+    #Test cases for control flow
+    assertTest "If true"
+      (global_num "let x = 1; if (true) { x = 5; }" "x" 5.0);
+    assertTest "If false"
+      (global_num "let x = 1; if (false) { x = 5; }" "x" 1.0);
+    assertTest "If else"
+      (global_num "let x = 1; if (false) { x = 5; } else { x = 9; }" "x" 9.0);
+    assertTest "While false"
+      (global_num "let x = 1; while (false) { x = 5; }" "x" 1.0);
+    assertTest "Factorial"
+      (let src = "let n: number = 5; let result = 1; while (n > 1) { result = result * n; n = n - 1; }" in global_num src "result" 120.0 && global_num src "n" 1.0);
+    assertTest "If true with else"
+      (global_num "let x = 0; if (true) { x = 1; } else { x = 2; }" "x" 1.0);
+    #Test cases for short circuit evaluation
+    assertTest "Short-circuit AND operation"
+      (global_bool "let x = false && (1 / 0 > 0);" "x" false);
+    assertTest "Short-circuit OR operation"
+      (global_bool "let x = true || (1 / 0 > 0);" "x" true);
+    assertTest "Short-circuit effects"
+      (let src = "let x = 0; let a = false && ((x = 1) === 1); let b = true || ((x = 2) === 2); let c = true && ((x = x + 3) === 3); let d = false || ((x = x + 4) === 7);" in global_num src "x" 7.0 && global_bool src "a" false && global_bool src "b" true && global_bool src "c" true && global_bool src "d" true);
+    #Test cases for functions 
+    assertTest "Function call"
+      (global_num "let add = (a: number, b: number): number => a + b; let x = add(3, 4);" "x" 7.0);
+    assertTest "No parameters"
+      (global_num "let answer = (): number => 42; let x = answer();" "x" 42.0);
+    assertTest "Boolean function"
+      (global_bool "let positive = (x: number): boolean => x > 0; let result = positive(5);" "result" true);
+    assertTest "Changing parameter"
+      (let src = "let bump = (x: number): number => (x = x + 1); let n = 5; let result = bump(n);" in global_num src "n" 5.0 && global_num src "result" 6.0);
+    #Test cases for closures and higher order functions
+    assertTest "Lexical scope"
+      (let src = "let x = 10; let f = (): number => x; { let x = 20; x = x + 1; } let result = f();" in global_num src "x" 10.0 && global_num src "result" 10.0);
+    assertTest "Counter closure"
+      (let src = "let counter = 0; let next = (): number => (counter = counter + 1); let a = next(); let b = next();" in global_num src "b" 2.0 && global_num src "counter" 2.0 && global_num src "a" 1.0);
+    assertTest "Escaping closure"
+      (let src = "let f = (): number => 0; { let x = 41; f = (): number => x + 1; } let result = f();" in global_num src "result" 42.0 && global_missing src "x");
+    assertTest "Returning a function"
+      (global_num "let makeAdder = (n: number): (x: number) => number => (x: number): number => x + n; let addFive = makeAdder(5); let result = addFive(10);" "result" 15.0);
+    assertTest "Higher-order functions"
+      (global_num "let compose = (f: (x: number) => number, g: (x: number) => number): (x: number) => number => (x: number): number => f(g(x)); let double = (x: number): number => x * 2; let increment = (x: number): number => x + 1; let result = compose(double, increment)(5);" "result" 12.0);
+    assertTest "Separate counters"
+      (let src = "let makeCounter = (start: number): () => number => (): number => (start = start + 1); let first = makeCounter(0); let second = makeCounter(10); let a = first(); let b = first(); let c = second(); let d = first();" in
+       global_num src "a" 1.0 && global_num src "b" 2.0 && global_num src "c" 11.0 && global_num src "d" 3.0);
+    assertTest "Passing functions as arguments"
+      (global_num "let applyTwice = (f: (x: number) => number, x: number): number => f(f(x)); let increment = (n: number): number => n + 1; let result = applyTwice(increment, 10);" "result" 12.0);
+    #Test cases for records 
+    assertTest "Record fields"
+      (global_num "let data = { a: 5, b: 7 }; let result = data.a + data.b;" "result" 12.0);
+    assertTest "Nested record"
+      (global_num "let data = { inner: { value: 42 } }; let result = data.inner.value;" "result" 42.0);
+    assertTest "Function in record"
+      (let src = "let operations = { square: (x: number): number => x * x, greet: (name: string): string => \"Hello, \" + name }; let result = operations.square(4); let message = operations.greet(\"MiniTS\");" in
+       global_num src "result" 16.0 && global_str src "message" "Hello, MiniTS");
+    assertTest "Record field order"
+      (global_num "let p: { x: number; y: number; } = { y: 2, x: 1 }; let result = p.x;" "result" 1.0);
+    assertTest "Empty record and block"
+      (test_succeeded "let empty = {}; {}");
+    assertTest "Student record name"
+      (let src = "let student = { name: \"Alice\", year: 2026 }; let name = student.name; let nextYear = student.year + 1;" in
+       global_str src "name" "Alice" && global_num src "nextYear" 2027.0);
+    assertTest "Student record type"
+      (test_succeeded "let student = { name: \"Alice\", year: 2026 }; let verified: { name: string; year: number; } = student;");
+    #Test cases for eval order 
+    assertTest "Loop condition effects"
+      (global_num "let x = 0; while ((x = x + 1) < 3) {}" "x" 3.0);
+    assertTest "Left-to-right arguments and records"
+      (let src = "let x = 0; let pair = (a: number, b: number): { first: number; second: number; } => ({ first: a, second: b }); let p = pair(x = x + 1, x = x + 1); let r = { first: (x = x + 1), second: (x = x + 1) }; let pf = p.first; let ps = p.second; let rf = r.first; let rs = r.second;" in
+       global_num src "pf" 1.0 && global_num src "ps" 2.0 && global_num src "rf" 3.0 && global_num src "rs" 4.0 && global_num src "x" 4.0);
+    #Test cases for type errors 
+    assertTest "Wrong type"
+      (type_failed "let x: number = true;");
+    assertTest "Invalid math"
+      (type_failed "let x = 1 + true;");
+    assertTest "Unknown variable"
+      (type_failed "let x = unknown;");
+    assertTest "Repeated variable"
+      (type_failed "let x = 1; let x = 2;");
+    assertTest "Self-reference"
+      (type_failed "let x = x + 1;");
+    assertTest "Wrong argument type"
+      (type_failed "let f = (x: number): number => x; let result = f(true);");
+    assertTest "Missing argument"
+      (type_failed "let f = (x: number): number => x; let result = f();");
+    assertTest "Wrong return type"
+      (type_failed "let f = (x: number): boolean => x + 1;");
+    assertTest "Invalid function call" (type_failed "let x = 5; let result = x(2);");
+    assertTest "Repeated parameter"
+      (type_failed "let f = (x: number, x: number): number => x;");
+    assertTest "Unknown field"
+      (type_failed "let data = { age: 21 }; let result = data.name;");
+    assertTest "Repeated field"
+      (type_failed "let data = { x: 1, x: 2 };");
+    assertTest "Repeated field type"
+      (type_failed "let x: { a: number; a: number; } = { a: 1 };");
+    assertTest "Missing field"
+      (type_failed "let x: { a: number; b: number; } = { a: 1 };");
+    assertTest "Comparing records"
+      (type_failed "let x = { a: 1 } === { a: 1 };");
+    assertTest "Comparing functions"
+      (type_failed "let f = (): number => 1; let x = f === f;");
+    assertTest "Spec: wrong assignment"
+      (type_failed "let x = 10; x = \"hello\";");
+    assertTest "Spec: invalid condition"
+      (type_failed "if (1) {}");
+    assertTest "Spec: extra field"
+      (type_failed "let p: { x: number; } = { x: 1, y: 2 };");
+    assertTest "Too many arguments"
+      (type_failed "let f = (): number => 1; let x = f(1);");
+    assertTest "Invalid while condition"
+      (type_failed "while (1) {}");
+    assertTest "Invalid unary minus"
+      (type_failed "let x = -true;");
+    assertTest "Invalid logical not"
+      (type_failed "let x = !1;");
+    assertTest "Invalid subtraction"
+      (type_failed "let x = true - 1;");
+    assertTest "Invalid multiplication"
+      (type_failed "let x = true * 1;");
+    assertTest "Invalid division"
+      (type_failed "let x = true / 1;");
+    assertTest "Invalid comparison"
+      (type_failed "let x = true < 1;");
+    assertTest "Invalid inequality"
+      (type_failed "let x = 1 !== true;");
+    assertTest "Invalid logical and"
+      (type_failed "let x = true && 1;");
+    assertTest "Invalid logical or"
+      (type_failed "let x = false || 1;");
+    assertTest "Field access on number"
+      (type_failed "let x = 1; let y = x.a;");
+    assertTest "Assignment to unknown variable"
+      (type_failed "x = 1;");
+    #Test cases for runtime errors 
+    assertTest "Division by zero"
+      (runtime_failed "let x = 5 / 0;");
+    #Test cases for parsing and identifier boundaries 
+    assertTest "Only comments"
+      (test_succeeded "// nothing here");
+    assertTest "Variable name"
+      (global_num "let letter_2 = 7; let result = letter_2;" "result" 7.0);
+    assertTest "Reserved variable name"
+      (parsing_failed "let let = 1;");
+    assertTest "Reserved field name"
+      (parsing_failed "let x = { while: 1 };");
+    assertTest "Missing semicolon"
+      (parsing_failed "let x = 5");
+    assertTest "Missing value"
+      (parsing_failed "let x = ;");
+    assertTest "Invalid operator"
+      (parsing_failed "let result = 1 = = = 1;");
+    assertTest "Extra invalid text"
+      (parsing_failed "let x = 1; @");
+    assertTest "Invalid escape"
+      (parsing_failed "let x = \"\\q\";");
+    assertTest "Unclosed string"
+      (parsing_failed "let x = \"hello;");
+    assertTest "Newline in string"
+      (parsing_failed "let x = \"hello\nworld\";");
+    assertTest "Missing decimal digits"
+      (parsing_failed "let x = 5.;");
+    assertTest "Missing leading digit"
+      (parsing_failed "let x = .5;");
+    assertTest "Invalid type name"
+      (parsing_failed "let x: integer = 5;");
+    assertTest "Valid string escapes"
+      (global_str "let x = \"a\\n\\t\\r\\\"\\\\b\";" "x" "a\n\t\r\"\\b");
+    assertTest "Whitespace and comments between tokens"
+      (global_num " \t// start\n let // name\n letter = 2 // operator\n + 3; // end\n \t" "letter" 5.0);
+    assertTest "Adjacent multi-character operators"
+      (global_bool "let x = 1===1&&2!==3||4<=3;" "x" true);
+    assertTest "Arrow and parenthesized expression backtracking"
+      (global_num "let f = (x: number): number => (x + 1); let result = f((2 + 3));" "result" 6.0);
+    assertTest "Trailing non-comment text"
+      (parsing_failed "let x = 1; garbage");
+    assertTest "Direct parsing with whitespace and comments"
+      (match parseProg " \t// start\n let x = 1; // end\n " { ParseSuccess _ rem => rem == ""; _ => false; });
+    assertTest "Public parse interface"
+      (match parse "let x = 1; // end" {
+        Ok (Program _) => true;
+        Err _ => false;
+      });
+    assertTest "Public parse rejects trailing input"
+      (match parse "let x = 1; garbage" {
+        Err _ => true;
+        Ok _ => false;
+      });
+    assertTest "Trailing record comma"
+      (parsing_failed "let r = { x: 1, };");
+    assertTest "Trailing parameter comma"
+      (parsing_failed "let f = (x: number,): number => x;");
+    assertTest "Trailing argument comma"
+      (parsing_failed "let f = (x: number): number => x; let y = f(1,);");
+    assertTest "Trailing function type comma"
+      (parsing_failed "let f: (x: number,) => number = (x: number): number => x;");
+    assertTest "Duplicate function type parameter"
+      (parsing_failed "let f: (a: number, a: number) => number = (x: number, y: number): number => x;");
+    assertTest "Unparenthesized record arrow body"
+      (parsing_failed "let f = (): { x: number; } => { x: 1 };");
+    assertTest "Non-finite numeric literal"
+      (parsing_failed "let x = 9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999;");
+    #Test cases for parse error 
+    assertTest "Invalid character position"
+      (match parseProg "let x = 1; let y = @;" {
+        ParseFailure err =>
+          parse_err_offset "let x = 1; let y = @;" err == 19;
+        _ => false;
+      });
+    assertTest "First character position"
+      (match parseProg "@;" {
+        ParseFailure err =>
+          parse_err_offset "@;" err == 0;
+        _ => false;
+      });
+    assertTest "Missing semicolon position"
+      (match parseProg "let x = 1" {
+        ParseFailure err =>
+          parse_err_offset "let x = 1" err == 9;
+        _ => false;
+      });
+    #Test cases for runtime eval 
+    assertTest "Runtime: invalid call"
+      (match evalExpr (FuncCall (NumbLiteral 1.0) [Var "missing"]) empty_env empty_store {
+        Err (RuntimeError message) =>
+          message == "Attempted to call non-function";
+        _ => false;
+      });
+    assertTest "Runtime: wrong arguments"
+      (match evalExpr (FuncCall (ArrowFunc [] NumType (NumbLiteral 1.0)) [Var "missing"]) empty_env empty_store {Err (RuntimeError message) =>
+          message == "Wrong num of arguments";
+        _ => false;
+      });
+    assertTest "Runtime: repeated variable"
+      (match execProgram (Program [LetStmt "x" None (NumbLiteral 1.0), LetStmt "x" None (Var "missing")]) {Err (RuntimeError message) =>
+          message == "Local declaration duplicated";
+        _ => false;
+      });
+    assertTest "Runtime: repeated field"
+      (match evalExpr (RecLiteral [RecField "a" (Var "missing"), RecField "a" (NumbLiteral 2.0)]) empty_env empty_store {
+        Err (RuntimeError message) =>
+          message == "Duplicate record field";
+        _ => false;
+      });
+    assertTest "Runtime: invalid equality"
+      (match evalExpr (BinExpr EqOp (NumbLiteral 1.0) (StrLiteral "1")) empty_env empty_store {
+        Err (RuntimeError _) => true;
+        _ => false;
+      });
+    assertTest "Var declaration"
+      (global_num "var x = 10;" "x" 10.0);
+    assertTest "Var annotation"
+      (global_num "var x: number = 5;" "x" 5.0);
+    assertTest "Var reassignment"
+      (global_num "var x = 5; x = 10;" "x" 10.0);
+    assertTest "Var reserved"
+      (parsing_failed "let var = 5;");
+    assertTest "Var duplicate"
+      (type_failed "var x = 5; let x = 10;");
+    assertTest "Var annotation mismatch"
+      (type_failed "var x: number = true;");
+    #Additional edge cases
+    assertTest "Recursive function assignment"
+      (let src = "let count = 0; let f = (n: number): boolean => true; f = (n: number): boolean => n === 0 || ((count = count + 1) > 0 && f(n - 1)); let result = f(5);" in
+       global_num src "count" 5.0 && global_bool src "result" true);
+    assertTest "Fresh loop locations"
+      (let src = "let i = 0; let first = (): number => 0; let second = (): number => 0; while (i < 2) { let x = i; if (i === 0) { first = (): number => x; } else { second = (): number => x; } i = i + 1; } let a = first(); let b = second();" in
+       global_num src "a" 0.0 && global_num src "b" 1.0);
+    assertTest "Unreachable if branch"
+      (type_failed "if (true) {} else { let x: number = false; }");
+    assertTest "Unreachable while body"
+      (type_failed "while (false) { let x: number = false; }");
+    assertTest "Record immutability"
+      (let src = "let r = { x: 1 }; let old = r; r = { x: 2 }; let a = old.x; let b = r.x;" in
+       global_num src "a" 1.0 && global_num src "b" 2.0);
+    assertTest "Short-circuited type error"
+      (type_failed "let x = false && 1;");
+    assertTest "Runtime: invalid store location"
+      (match evalExpr (Var "x") (Env [Bind "x" 0] None) empty_store {
+        Err (RuntimeError message) => message == "Invalid: variable loc";
+        _ => false;
+      })
+  };

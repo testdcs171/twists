@@ -1,0 +1,577 @@
+include "checker.kl";
+
+type RuntimeError
+  = RuntimeError String;
+
+type Bind
+  = Bind String Int;
+
+type Env
+  = Env [Bind] (Option Env);
+
+type Value
+  = NumVal Float
+  | BoolVal Bool
+  | StrVal String
+  | NullVal
+  | RecVal [ValField]
+  | ClosureVal [Parameter] Expr Env;
+
+type ValField
+  = ValField String Value;
+
+type StoreCell
+  = StoreCell Int Value;
+
+type Store
+  = Store [StoreCell] Int;
+
+type Execution
+  = Execution Env Store;
+
+type Alloc
+  = Alloc Int Store;
+
+type Pair a b
+  = Pair a b;
+
+type ValsRes
+  = ValsRes [Value] Store;
+
+type FieldsRes
+  = FieldsRes [ValField] Store;
+
+let empty_env =
+  Env [] None;
+
+let empty_store =
+  Store [] 0;
+
+let enter_env env =
+  Env [] (Some env);
+
+let add_binding name loc env =
+  match env {
+    Env bindings parent_env =>
+      Env (Bind name loc :: bindings) parent_env;
+  };
+
+letrec find_binding name bindings =
+  match bindings {
+    [] => None;
+    Bind curr loc :: rest =>
+      if curr == name then
+        Some loc
+      else
+        find_binding name rest;
+  };
+
+letrec lookup_loc name env =
+  match env {
+    Env bindings parent_env =>
+      match find_binding name bindings {
+        Some loc => Some loc;
+        None =>
+          match parent_env {
+            Some outer_env =>
+              lookup_loc name outer_env;
+            None => None;
+          };
+      };
+  };
+
+letrec read_cells loc cells =
+  match cells {
+    [] => None;
+    StoreCell curr val :: rest =>
+      if curr == loc then
+        Some val
+      else
+        read_cells loc rest;
+  };
+
+let read_store loc store =
+  match store {
+    Store cells _ =>
+      read_cells loc cells;
+  };
+
+let alloc_val val store =
+  match store {
+    Store cells next =>
+      Alloc next
+        (Store (StoreCell next val :: cells) (next + 1));
+  };
+
+letrec replace_cell loc val cells =
+  match cells {
+    [] => [];
+    StoreCell curr old_val :: rest =>
+      if curr == loc then
+        StoreCell curr val :: rest
+      else
+        StoreCell curr old_val ::
+          replace_cell loc val rest;
+  };
+
+let write_store loc val store =
+  match store {
+    Store cells next =>
+      Store (replace_cell loc val cells) next;
+  };
+
+letrec find_val_field name fields =
+  match fields {
+    [] => None;
+    ValField curr val :: rest =>
+      if curr == name then
+        Some val
+      else
+        find_val_field name rest;
+  };
+
+letrec same_len left right =
+  match left {
+    [] =>
+      match right {
+        [] => true;
+        _ => false;
+      };
+    _ :: left_rest =>
+      match right {
+        [] => false;
+        _ :: right_rest => same_len left_rest right_rest;
+      };
+  };
+
+letrec has_rec_field name fields =
+  match fields {
+    [] => false;
+    RecField curr _ :: rest =>
+      if name == curr then true else has_rec_field name rest;
+  };
+
+letrec has_duplicates fields =
+  match fields {
+    [] => false;
+    RecField name _ :: rest =>
+      if has_rec_field name rest then true
+      else has_duplicates rest;
+  };
+
+let valid_eq_operands left right =
+  match left {
+    NumVal _ =>
+      match right { NumVal _ => true; _ => false; };
+    BoolVal _ =>
+      match right { BoolVal _ => true; _ => false; };
+    StrVal _ =>
+      match right { StrVal _ => true; _ => false; };
+    NullVal =>
+      match right { NullVal => true; _ => false; };
+    _ => false;
+  };
+
+let val_equals left right =
+  match left {
+    NumVal x =>
+      match right {
+        NumVal y => x == y;
+        _ => false;
+      };
+    BoolVal x =>
+      match right {
+        BoolVal y => x == y;
+        _ => false;
+      };
+    StrVal x =>
+      match right {
+        StrVal y => x == y;
+        _ => false;
+      };
+    NullVal =>
+      match right {
+        NullVal => true;
+        _ => false;
+      };
+    _ => false;
+  };
+
+let eval_unary op val =
+  match op {
+    NegOp =>
+      match val {
+        NumVal x => Ok (NumVal (0.0 -. x));
+        _ => Err (RuntimeError "Unary minus requires a number");
+      };
+    NotOp =>
+      match val {
+        BoolVal x => Ok (BoolVal (x == false));
+        _ => Err (RuntimeError "Logical not requires a bool");
+      };
+  };
+
+let bind_result res next =
+  match res {
+    Err err => Err err;
+    Ok val => next val;
+  };
+
+let with_nums left right message next =
+  match left {
+    NumVal x =>
+      match right {
+        NumVal y => next x y;
+        _ => Err (RuntimeError message);
+      };
+    _ => Err (RuntimeError message);
+  };
+
+let eval_binary op left right =
+  match op {
+    AddOp =>
+      match left {
+        NumVal x =>
+          match right {
+            NumVal y => Ok (NumVal (x +. y));
+            _ => Err (RuntimeError "Invalid: addition");
+          };
+        StrVal x =>
+          match right {
+            StrVal y => Ok (StrVal (str_concat x y));
+            _ => Err (RuntimeError "Invalid: addition");
+          };
+        _ => Err (RuntimeError "Invalid: addition");
+      };
+    SubOp =>
+      with_nums left right "Invalid: subtraction"
+        (fn x => fn y => Ok (NumVal (x -. y)));
+    MulOp =>
+      with_nums left right "Invalid: multiplication"
+        (fn x => fn y => Ok (NumVal (x *. y)));
+    DivOp =>
+      match left {
+        NumVal x =>
+          match right {
+            NumVal y =>
+              if y == 0.0 then
+                Err (RuntimeError "Divided by zero")
+              else
+                Ok (NumVal (x /. y));
+            _ => Err (RuntimeError "Invalid: division");
+          };
+        _ => Err (RuntimeError "Invalid: division");
+      };
+    LessOp =>
+      with_nums left right "Invalid: comparison"
+        (fn x => fn y => Ok (BoolVal (x <. y)));
+    LessOrEqOp =>
+      with_nums left right "Invalid: comparison"
+        (fn x => fn y => Ok (BoolVal (x <=. y)));
+    GreaterOp =>
+      with_nums left right "Invalid: comparison"
+        (fn x => fn y => Ok (BoolVal (x >. y)));
+    GreaterOrEqOp =>
+      with_nums left right "Invalid: comparison"
+        (fn x => fn y => Ok (BoolVal (x >=. y)));
+    EqOp =>
+      if valid_eq_operands left right then
+        Ok (BoolVal (val_equals left right))
+      else
+        Err (RuntimeError "Invalid: equality operands");
+    NotEqOp =>
+      if valid_eq_operands left right then
+        Ok (BoolVal (val_equals left right == false))
+      else
+        Err (RuntimeError "Invalid: equality operands");
+    AndOp =>
+      match left {
+        BoolVal x =>
+          match right {
+            BoolVal y => Ok (BoolVal (x && y));
+            _ => Err (RuntimeError "Invalid: logical and");
+          };
+        _ => Err (RuntimeError "Invalid: logical and");
+      };
+    OrOp =>
+      match left {
+        BoolVal x =>
+          match right {
+            BoolVal y => Ok (BoolVal (x || y));
+            _ => Err (RuntimeError "Invalid: logical or");
+          };
+        _ => Err (RuntimeError "Invalid: logical or");
+      };
+  };
+
+letrec bind_vals params vals env store =
+  match params {
+    [] =>
+      match vals {
+        [] => Ok (Pair env store);
+        _ => Err (RuntimeError "Too many args");
+      };
+    Parameter name _ :: rest =>
+      match vals {
+        [] => Err (RuntimeError "Too little args");
+        val :: rem =>
+          let alloc = alloc_val val store in
+          match alloc {
+            Alloc loc next_store =>
+              bind_vals
+                rest
+                rem
+                (add_binding name loc env)
+                next_store;
+          };
+      };
+  };
+
+letrec evalExpr (expr: Expr) (env: Env) (store: Store): Result (Pair Value Store) RuntimeError =
+  letrec eval_args args curr_store =
+    match args {
+      [] => Ok (ValsRes [] curr_store);
+      first :: rest =>
+        match evalExpr first env curr_store {
+          Err err => Err err;
+          Ok (Pair val next_store) =>
+            match eval_args rest next_store {
+              Err err => Err err;
+              Ok (ValsRes vals final_store) => Ok (ValsRes (val :: vals) final_store);
+            };
+        };
+    } in
+  letrec eval_fields fields curr_store =
+    match fields {
+      [] => Ok (FieldsRes [] curr_store);
+      RecField name field_expr :: rest =>
+        match evalExpr field_expr env curr_store {
+          Err err => Err err;
+          Ok (Pair val next_store) =>
+            match eval_fields rest next_store {
+              Err err => Err err;
+              Ok (FieldsRes vals final_store) =>
+                Ok
+                  (FieldsRes
+                    (ValField name val :: vals)
+                    final_store);
+            };
+        };
+    } in
+  match expr {
+    NumbLiteral num =>
+      if (num -. num) == 0.0 then
+        Ok (Pair (NumVal num) store)
+      else
+        Err (RuntimeError "Non-finite number literal");
+    BoolLiteral val => Ok (Pair (BoolVal val) store);
+    StrLiteral val => Ok (Pair (StrVal val) store);
+    NullLiteral => Ok (Pair NullVal store);
+    Var name =>
+      match lookup_loc name env {
+        None => Err (RuntimeError "Undefined variable");
+        Some loc =>
+          match read_store loc store {
+            None => Err (RuntimeError "Invalid: variable loc");
+            Some val => Ok (Pair val store);
+          };
+      };
+    Assignment name val_expr =>
+      match lookup_loc name env {
+        None => Err (RuntimeError "Undefined variable assignment");
+        Some loc =>
+          match evalExpr val_expr env store {
+            Err err => Err err;
+            Ok (Pair val next_store) =>
+              Ok
+                (Pair val
+                  (write_store loc val next_store));
+          };
+      };
+    UnaryExpr op operand =>
+      match evalExpr operand env store {
+        Err err => Err err;
+        Ok (Pair val next_store) =>
+          bind_result (eval_unary op val) (fn res =>
+            Ok (Pair res next_store));
+      };
+    BinExpr AndOp left right =>
+      match evalExpr left env store {
+        Err err => Err err;
+        Ok (Pair (BoolVal false) next_store) => Ok (Pair (BoolVal false) next_store);
+        Ok (Pair (BoolVal true) next_store) =>
+          match evalExpr right env next_store {
+            Err err => Err err;
+            Ok (Pair (BoolVal res) final_store) => Ok (Pair (BoolVal res) final_store);
+            Ok _ => Err (RuntimeError "Logical and requires booleans");
+          };
+        Ok _ => Err (RuntimeError "Logical and requires booleans");
+      };
+    BinExpr OrOp left right =>
+      match evalExpr left env store {
+        Err err => Err err;
+        Ok (Pair (BoolVal true) next_store) => Ok (Pair (BoolVal true) next_store);
+        Ok (Pair (BoolVal false) next_store) =>
+          match evalExpr right env next_store {
+            Err err => Err err;
+            Ok (Pair (BoolVal res) final_store) => Ok (Pair (BoolVal res) final_store);
+            Ok _ => Err (RuntimeError "Logical or requires booleans");
+          };
+        Ok _ => Err (RuntimeError "Logical or requires booleans");
+      };
+    BinExpr op left right =>
+      match evalExpr left env store {
+        Err err => Err err;
+        Ok (Pair left_val next_store) =>
+          match evalExpr right env next_store {
+            Err err => Err err;
+            Ok (Pair right_val final_store) =>
+              bind_result (eval_binary op left_val right_val) (fn res =>
+                Ok (Pair res final_store));
+          };
+      };
+    ArrowFunc params _ body => Ok (Pair (ClosureVal params body env) store);
+    FuncCall callee args =>
+      match evalExpr callee env store {
+        Err err => Err err;
+        Ok (Pair callee_val next_store) =>
+          match callee_val {
+            ClosureVal params body captured_env =>
+              if same_len params args == false then
+                Err (RuntimeError "Wrong num of arguments")
+              else
+                match eval_args args next_store {
+                  Err err => Err err;
+                  Ok (ValsRes vals after_args) =>
+                    match bind_vals
+                      params vals (enter_env captured_env) after_args {
+                      Err err => Err err;
+                      Ok (Pair call_env call_store) =>
+                        evalExpr body call_env call_store;
+                    };
+                };
+            _ => Err (RuntimeError "Attempted to call non-function");
+          };
+      };
+    RecLiteral fields =>
+      if has_duplicates fields then
+        Err (RuntimeError "Duplicate record field")
+      else
+        match eval_fields fields store {
+          Err err => Err err;
+          Ok (FieldsRes vals next_store) => Ok (Pair (RecVal vals) next_store);
+        };
+    FieldAccess obj field_name =>
+      match evalExpr obj env store {
+        Err err => Err err;
+        Ok (Pair obj_val next_store) =>
+          match obj_val {
+            StrVal s =>
+              if field_name == "length" then
+                Ok (Pair (NumVal (int_to_float (str_len s))) next_store)
+              else
+                Err (RuntimeError "Unknown string field");
+            RecVal fields =>
+              match find_val_field field_name fields {
+                None => Err (RuntimeError "Unknown record field");
+                Some val => Ok (Pair val next_store);
+              };
+            _ => Err (RuntimeError "Field access requires record");
+          };
+      };
+  };
+
+letrec execStmt (stmt: Stmt) (env: Env) (store: Store): Result (Pair Env Store) RuntimeError =
+  letrec exec_block stmts curr_env curr_store =
+    match stmts {
+      [] => Ok (Pair curr_env curr_store);
+      first :: rest =>
+        match execStmt first curr_env curr_store {
+          Err err => Err err;
+          Ok (Pair next_env next_store) =>
+            exec_block rest next_env next_store;
+        };
+    } in
+  letrec exec_while cond body curr_store =
+    match evalExpr cond env curr_store {
+      Err err => Err err;
+      Ok (Pair (BoolVal false) next_store) => Ok (Pair env next_store);
+      Ok (Pair (BoolVal true) next_store) =>
+        match execStmt body env next_store {
+          Err err => Err err;
+          Ok (Pair _ after_body) =>
+            exec_while cond body after_body;
+        };
+      Ok _ => Err (RuntimeError "While condition must be a boolean");
+    } in
+  match stmt {
+    LetStmt name _ init_val =>
+      match env {
+        Env bindings _ =>
+          match find_binding name bindings {
+            Some _ => Err (RuntimeError "Local declaration duplicated");
+            None =>
+              match evalExpr init_val env store {
+                Err err => Err err;
+                Ok (Pair val next_store) =>
+                  let alloc = alloc_val val next_store in
+                  match alloc {
+                    Alloc loc final_store =>
+                      Ok
+                        (Pair (add_binding name loc env) final_store);
+                  };
+              };
+          };
+      };
+    ExprStmt expr =>
+      match evalExpr expr env store {
+        Err err => Err err;
+        Ok (Pair _ next_store) => Ok (Pair env next_store);
+      };
+    BlockStmt stmts =>
+      match exec_block stmts (enter_env env) store {
+        Err err => Err err;
+        Ok (Pair _ next_store) => Ok (Pair env next_store);
+      };
+    IfStmt cond then_branch else_branch =>
+      match evalExpr cond env store {
+        Err err => Err err;
+        Ok (Pair (BoolVal true) next_store) =>
+          match execStmt then_branch env next_store {
+            Err err => Err err;
+            Ok (Pair _ final_store) => Ok (Pair env final_store);
+          };
+        Ok (Pair (BoolVal false) next_store) =>
+          match else_branch {
+            None => Ok (Pair env next_store);
+            Some branch =>
+              match execStmt branch env next_store {
+                Err err => Err err;
+                Ok (Pair _ final_store) => Ok (Pair env final_store);
+              };
+          };
+        Ok _ => Err (RuntimeError "If condition must be a bool");
+      };
+    WhileStmt cond body =>
+      exec_while cond body store;
+  };
+
+letrec exec_stmts stmts env store =
+  match stmts {
+    [] => Ok (Pair env store);
+    first :: rest =>
+      match execStmt first env store {
+        Err err => Err err;
+        Ok (Pair next_env next_store) =>
+          exec_stmts rest next_env next_store;
+      };
+  };
+
+let execProgram (prog: Program): Result Execution RuntimeError =
+  match prog {
+    Program stmts =>
+      match exec_stmts stmts empty_env empty_store {
+        Err err => Err err;
+        Ok (Pair env store) => Ok (Execution env store);
+      };
+  };

@@ -1,0 +1,64 @@
+type Result a e
+  = Ok a
+  | Err e;
+
+type UnaryOp
+  = NegOp
+  | NotOp;
+
+type BinaryOp
+  = AddOp
+  | SubOp
+  | MulOp
+  | DivOp
+  | LessOp
+  | LessOrEqOp
+  | GreaterOp
+  | GreaterOrEqOp
+  | EqOp
+  | NotEqOp
+  | AndOp
+  | OrOp;
+
+type Type
+  = NumType
+  | BoolType
+  | StrType
+  | NullType
+  | FunctType [Type] Type
+  | RecType [TypeField];
+
+type Parameter
+  = Parameter String Type;
+
+type TypeField
+  = TypeField String Type;
+
+type RecField
+  = RecField String Expr;
+  
+type Expr
+  = NumbLiteral Float
+  | BoolLiteral Bool
+  | StrLiteral String
+  | NullLiteral
+  | Var String
+  | Assignment String Expr
+  | UnaryExpr UnaryOp Expr
+  | BinExpr BinaryOp Expr Expr
+  | ArrowFunc [Parameter] Type Expr
+  | FuncCall Expr [Expr]
+  | RecLiteral [RecField]
+  | FieldAccess Expr String;
+
+type Stmt
+  = LetStmt String (Option Type) Expr
+  | IfStmt Expr Stmt (Option Stmt)
+  | BlockStmt [Stmt]
+  | ExprStmt Expr
+  | WhileStmt Expr Stmt
+  | BreakStmt
+  | ContinueStmt;
+
+type Program
+  = Program [Stmt];

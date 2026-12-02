@@ -1,0 +1,30 @@
+include "eval.kl";
+
+type Error
+  = ParseErrRes ParseError
+  | TypeErrRes TypeError
+  | RuntimeErrRes RuntimeError;
+
+let run (src: String): Result Execution Error =
+  match parse src {
+    Err err => Err (ParseErrRes err);
+    Ok prog =>
+      match checkProgram prog {
+        Err err => Err (TypeErrRes err);
+        Ok _ =>
+          match execProgram prog {
+            Err err => Err (RuntimeErrRes err);
+            Ok exec => Ok exec;
+          };
+      };
+  };
+
+let getGlobal (exec: Execution) (name: String): Option Value =
+  match exec {
+    Execution env store =>
+      match lookup_loc name env {
+        None => None;
+        Some loc =>
+          read_store loc store;
+      };
+  };
