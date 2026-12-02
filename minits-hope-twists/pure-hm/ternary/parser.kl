@@ -1,0 +1,1258 @@
+# parser.kl -- parser combinators and the MiniTS grammar.
+#
+# Parsers work directly on the source text: there is no lexer. The input
+# state is the original source plus a cursor (offset, line, column), so
+# backtracking is just "run the other parser on the old Input value".
+#
+# HOW TO READ THIS FILE
+#   Part 1  what a parser IS (a function from Input to Reply)
+#   Part 2  the building blocks, one line of grammar each:
+#             p q -> bindP/thenP   p | q -> orP   p* -> manyP   p+ -> someP
+#             p? -> optionP        p (sep p)* -> sepBy1P   left-assoc ops -> chainl1
+#   Part 3  single characters and exact text
+#   Part 4  tokens: the same, plus "skip the spaces after" (lexeme)
+#   Part 5  number and string literals
+#   Parts 6-8  the MiniTS grammar, written as do (bindP) blocks that read like
+#             the grammar rules in the spec: one line per piece, top to bottom.
+#
+# HOW TO READ A do (bindP) BLOCK
+#   do (bindP) {
+#     keywordP "while";           <- match "while", ignore the result
+#     let! cond = exprP;          <- parse an expression, call it cond
+#     let! body = blockP stmt;    <- parse a block, call it body
+#     pureP (SWhile cond body)    <- the result: the AST built from the pieces
+#   }
+#   If any line fails, the whole block fails (and orP may try another option).
+include "syntax.kl";
+
+# =====================================================================
+# Part 1: Parser representation
+# =====================================================================
+
+# Input source length offset line column
+#   WHERE the parser is in the text. The text itself is never cut up: only
+#   the cursor (offset) moves forward, like a bookmark.
+#
+#   field    type    meaning                              changes?
+#   source   String  the whole program text               never
+#   length   Int     str_len source                       never
+#   offset   Int     index of the next char (from 0)      +1 per char eaten
+#   line     Int     current line (from 1)                +1 after a "\n"
+#   column   Int     current column (from 1)              +1 per char, 1 after "\n"
+#
+#   offset/length are for the parser: atEnd checks offset >= length, and
+#   furthest compares offsets. line/column are only for error messages
+#   ("2:1: expected ';'"). length is stored so atEnd needn't recompute it.
+#
+#   makeInput "let x" = Input "let x" 5 0 1 1      (offset 0 = line 1, column 1)
+#   after eating "let"   Input "let x" 5 3 1 4      (offset 3 points at ' ')
+#
+#   advanceInput across "a\nb":
+#     Input "a\nb" 3 0 1 1      start
+#     Input "a\nb" 3 1 1 2      after 'a'    column +1
+#     Input "a\nb" 3 2 2 1      after "\n"   line +1, column back to 1
+type Input
+  = Input String Int Int Int Int;
+
+# ParseError offset line column message
+#   Why and where parsing failed, e.g.  ParseError 9 2 1 "expected ';'"
+#   showParseError prints it as  "2:1: expected ';'".
+type ParseError
+  = ParseError Int Int Int String;
+
+# Reply a: what you get back from running a Parser a.
+#   POk value rest err   success: the value, the input AFTER the eaten text,
+#                        and the furthest error seen along the way
+#   PFail err            failure, with where and why
+# The "furthest error" is only for good messages: if an alternative failed
+# deep inside the text, that position is reported instead of the start.
+type Reply a
+  = POk a Input ParseError
+  | PFail ParseError;
+
+# Parser a: something that can read an `a` from the input.
+#   It is just a wrapped function  Input -> Reply a.  runP unwraps it and calls it.
+#   charP "x" : Parser String     numberP : Parser Expr     stmtP : Parser Stmt
+#
+# HOW TO READ THE EXAMPLES IN THIS FILE
+#   p on "abc"  =>  ok "a", rest "bc"     p succeeded, produced "a", left "bc"
+#   p on "xyz"  =>  fail 1:1 expected 'a' p failed at line 1, column 1
+type Parser a
+  = Parser (Input -> Reply a);
+
+# runP :: Parser a -> Input -> Reply a
+let runP p inp =
+  match p {
+    Parser f => f inp;
+  };
+
+# makeInput :: String -> Input
+let makeInput src =
+  Input src (str_len src) 0 1 1;
+
+# inputOffset :: Input -> Int
+let inputOffset inp =
+  match inp {
+    Input _ _ off _ _ => off;
+  };
+
+# atEnd :: Input -> Bool
+let atEnd inp =
+  match inp {
+    Input _ len off _ _ => off >= len;
+  };
+
+# errorAt :: Input -> String -> ParseError
+let errorAt inp msg =
+  match inp {
+    Input _ _ off line col => ParseError off line col msg;
+  };
+
+# noError :: ParseError
+# noError: placeholder "furthest error" that loses to every real error.
+let noError =
+  ParseError (0 - 1) 0 0 "";
+
+# errOffset :: ParseError -> Int
+let errOffset e =
+  match e {
+    ParseError off _ _ _ => off;
+  };
+
+# furthest :: ParseError -> ParseError -> ParseError
+#   Keep the error that got further into the input. On a tie keep the
+#   later one (it describes what was expected most recently).
+let furthest e1 e2 =
+  if errOffset e1 > errOffset e2 then e1 else e2;
+
+# showParseError :: ParseError -> String     e.g. "2:7: expected ';'"
+let showParseError e =
+  match e {
+    ParseError _ line col msg =>
+      str_join [int_to_string line, ":", int_to_string col, ": ", msg];
+  };
+
+# advanceInput :: Input -> String -> Input   (move past one character c)
+let advanceInput inp c =
+  match inp {
+    Input src len off line col =>
+      if c == "\r" then
+        Input src len (off + 1) (line + 1) 1
+      else if c == "\n" then
+        let followsCR = if off > 0 then str_at src (off - 1) == "\r" else false in
+        Input src len (off + 1) (if followsCR then line else line + 1) 1
+      else
+        Input src len (off + 1) line (col + 1);
+  };
+
+# =====================================================================
+# Part 2: Reusable combinators
+# =====================================================================
+
+# pureP :: a -> Parser a          (succeed without consuming)
+# pureP x : succeed with x and eat nothing.           grammar: (nothing)
+#   pureP 5 on "abc"  =>  ok 5, rest "abc"
+# Usually the LAST line of a do block, to return the AST you built:
+#   pureP (SLet name ann init)
+let pureP x =
+  Parser (fn inp => POk x inp noError);
+
+# failP :: String -> Parser a     (fail at the current position)
+# failP msg : always fail, right here, with msg.
+#   failP "nope" on "abc"  =>  fail 1:1 nope
+let failP msg =
+  Parser (fn inp => PFail (errorAt inp msg));
+
+# bindP :: Parser a -> (a -> Parser b) -> Parser b      (sequencing)
+# bindP p k : SEQUENCING.  Run p; if it gives x, run (k x) on what is left.
+#   If either part fails, the whole thing fails.          grammar: p q
+#   You rarely call it directly. These all mean the same:
+#     bindP p (fn x => q)        p `bindP` (fn x => q)        do (bindP) { let! x = p; q }
+#   do (bindP) { let! x = charP "a"; let! y = charP "b"; pureP (str_concat y x) }
+#     on "abc"  =>  ok "ba", rest "c"
+let bindP p k =
+  Parser (fn inp =>
+    match runP p inp {
+      PFail e => PFail e;
+      POk x rest e1 =>
+        match runP (k x) rest {
+          PFail e2 => PFail (furthest e1 e2);
+          POk y rest2 e2 => POk y rest2 (furthest e1 e2);
+        };
+    });
+
+# mapP :: (a -> b) -> Parser a -> Parser b
+# mapP f p : run p, then change its result with f. Eats exactly what p eats.
+#   mapP (fn d => d == "7") (satisfyP "digit" isDigitChar) on "7x"  =>  ok true, rest "x"
+# Typical use, turning matched text into AST:  mapP (fn _ => EBool true) (keywordP "true")
+let mapP f p =
+  p `bindP` (fn x => pureP (f x));
+
+# thenP :: Parser a -> Parser b -> Parser b      (run p, keep q's result)
+# thenP p q : run p, IGNORE its result, then run q and keep q's result.
+#   Written  p `thenP` q,  or just  p;  as a line in a do block.
+#   charP "(" `thenP` charP "x"  on "(x)"  =>  ok "x", rest ")"
+let thenP p q =
+  p `bindP` (fn _ => q);
+
+# skipAfter :: Parser a -> Parser b -> Parser a  (run p then q, keep p's result)
+# skipAfter p q : run p, then q, but KEEP p's result (q's is ignored).
+#   The mirror image of thenP: use it for "this thing, then some junk after it".
+#   charP "x" `skipAfter` charP ";"  on "x;y"  =>  ok "x", rest "y"
+let skipAfter p q =
+  p `bindP` (fn x => q `bindP` (fn _ => pureP x));
+
+# orP :: Parser a -> Parser a -> Parser a
+# orP p q : ALTERNATIVES.  Try p; if p fails, try q.         grammar: p | q
+#   q starts from the SAME place p started, even if p had already eaten text
+#   before failing (this is the "backtracking" the spec asks for).
+#   orP (textP "let") (textP "lex")  on "lex"  =>  ok "lex", rest ""
+#   orP (textP "let") (textP "lex")  on "lot"  =>  fail 1:1 expected 'lex'
+# Order matters: the first alternative that succeeds wins.
+let orP p q =
+  Parser (fn inp =>
+    match runP p inp {
+      POk x rest e => POk x rest e;
+      PFail e1 =>
+        match runP q inp {
+          PFail e2 => PFail (furthest e1 e2);
+          POk y rest e2 => POk y rest (furthest e1 e2);
+        };
+    });
+
+# choiceP :: [Parser a] -> Parser a
+# choiceP [p1, p2, ...] : orP over a whole list; first one that works wins.
+#   grammar: p1 | p2 | ...
+#   choiceP [charP "a", charP "b", charP "c"]  on "c"  =>  ok "c", rest ""
+letrec choiceP ps =
+  match ps {
+    [] => failP "no alternative matched";
+    p :: [] => p;
+    p :: rest => orP p (choiceP rest);
+  };
+
+# manyLoop :: Parser a -> Input -> [a] -> ParseError -> Reply [a]
+# manyLoop: the loop behind manyP (you never call it yourself).
+#   Keeps running p, collecting results, until p fails. It also stops if p
+#   succeeds WITHOUT eating anything, otherwise `manyP (pureP x)` would loop forever.
+letrec manyLoop p inp acc err =
+  match runP p inp {
+    PFail e => POk (listReverse acc) inp (furthest err e);
+    POk x rest e =>
+      if inputOffset rest == inputOffset inp then
+        POk (listReverse (x :: acc)) rest (furthest err e)
+      else
+        manyLoop p rest (x :: acc) (furthest err e);
+  };
+
+# manyP :: Parser a -> Parser [a]           (zero or more)
+# manyP p : ZERO OR MORE p, collected in a list.               grammar: p*
+#   Never fails: no match at all just gives [].
+#   manyP (charP "a")  on "aab"  =>  ok ["a", "a"], rest "b"
+#   manyP (charP "a")  on "b"    =>  ok [], rest "b"
+let manyP p =
+  Parser (fn inp => manyLoop p inp [] noError);
+
+# manyPstr :: Parser String -> Parser String     (zero or more, glued into one String)
+#   manyPstr (charP "a")  on "aab"  =>  ok "aa", rest "b"
+#   manyPstr (charP "a")  on "b"    =>  ok "", rest "b"
+let manyPstr p =
+  mapP (fn xs => str_join xs) (manyP p);
+
+# someP :: Parser a -> Parser [a]           (one or more)
+# someP p : ONE OR MORE p.                                      grammar: p+
+#   someP (charP "a")  on "aab"  =>  ok ["a", "a"], rest "b"
+#   someP (charP "a")  on "b"    =>  fail 1:1 expected 'a'
+let someP p =
+  p `bindP` (fn x => mapP (fn xs => x :: xs) (manyP p));
+
+# somePstr :: Parser String -> Parser String     (one or more, glued into one String)
+#   somePstr (charP "a")  on "aab"  =>  ok "aa", rest "b"
+#   somePstr (charP "a")  on "b"    =>  fail 1:1 expected 'a'
+let somePstr p =
+  mapP (fn xs => str_join xs) (someP p);
+
+# optionP :: Parser a -> Parser (Option a)  (optional)
+# optionP p : p OR NOTHING. Never fails.                        grammar: p?
+#   optionP (charP "a")  on "ab"  =>  ok Some "a", rest "b"
+#   optionP (charP "a")  on "b"   =>  ok None, rest "b"
+# Used for optional parts, e.g. the ": Type" in  let x: number = 1;
+let optionP p =
+  orP (mapP (fn x => Some x) p) (pureP None);
+
+# optionDefP :: a -> Parser a -> Parser a     (optional, with a default)
+# optionDefP d p : p, or d if p fails. Never fails.             grammar: p?
+#   Like optionP, but no Some/None to match on afterwards.
+#   optionDefP "0" (charP "a")  on "ab"  =>  ok "a", rest "b"
+#   optionDefP "0" (charP "a")  on "b"   =>  ok "0", rest "b"
+let optionDefP d p =
+  orP p (pureP d);
+
+# sepBy1P :: Parser a -> Parser s -> Parser [a]   (p (sep p)*)
+# sepBy1P p sep : one or more p, separated by sep.       grammar: p (sep p)*
+#   The separators are thrown away, only the p results are kept.
+#   sepBy1P digit (charP ",")  on "1,2,3)"  =>  ok ["1", "2", "3"], rest ")"
+let sepBy1P p sep =
+  p `bindP` (fn x => mapP (fn xs => x :: xs) (manyP (sep `thenP` p)));
+
+# sepByP :: Parser a -> Parser s -> Parser [a]    ((p (sep p)*)?)
+# sepByP p sep : like sepBy1P but zero items is fine.  grammar: (p (sep p)*)?
+#   Used for argument lists, parameter lists and record fields:
+#   sepByP digit (charP ",")  on ")"  =>  ok [], rest ")"
+let sepByP p sep =
+  orP (sepBy1P p sep) (pureP []);
+
+# sepEndByP :: Parser a -> Parser s -> Parser [a]   ((p (sep p)*)? sep?)
+# sepEndByP p sep : like sepByP, but one trailing sep is allowed.
+#   grammar: (p (sep p)*)? sep?
+#   sepEndByP digitP (charP ",")  on "1,2,)"  =>  ok ["1", "2"], rest ")"
+#   sepEndByP digitP (charP ",")  on "1,2)"   =>  ok ["1", "2"], rest ")"
+let sepEndByP p sep =
+  sepByP p sep `skipAfter` optionP sep;
+
+# chainl1 :: Parser a -> Parser (a -> a -> a) -> Parser a
+# chainl1 p op : p (op p)*, combined LEFT to RIGHT.   (left-associative operators)
+#   op is a parser that returns a FUNCTION that joins two results.
+#   With p = numbers and op = "-":   1 - 2 - 3   becomes   (1 - 2) - 3
+#   exprP on "1 - 2 - 3"  =>  ok (- (- 1 2) 3)
+# Every binary-operator level (multiplication, addition, ...) is one chainl1.
+let chainl1 p op =
+  p `bindP` (fn first =>
+    mapP
+      (fn rest => listFoldl (fn acc pr => match pr { Pair f x => f acc x; }) first rest)
+      (manyP (op `bindP` (fn f => mapP (fn x => Pair f x) p))));
+
+# chainr1 :: Parser a -> Parser (a -> a -> a) -> Parser a
+# chainr1 p op : p (op p)*, combined RIGHT to LEFT.   (right-associative operators)
+#   Like chainl1, but  a op b op c  becomes  a op (b op c)  (e.g. a ** b ** c).
+#   chainr1 digitP (mapP (fn _ => fn a b => str_join ["(", a, "^", b, ")"]) (charP "^"))
+#     on "1^2^3"  =>  ok "(1^(2^3))", rest ""
+letrec chainr1 p op =
+  do (bindP) {
+    let! l = p;
+    orP
+      (do (bindP) {
+         let! f = op;
+         let! r = chainr1 p op;
+         pureP (f l r)
+       })
+      (pureP l)
+  };
+
+# notFollowedByP :: Parser a -> String -> Parser Unit
+# notFollowedByP p msg : LOOKAHEAD. Succeeds (eating nothing) only if p would FAIL here.
+#   notFollowedByP (charP "a") "no a here"  on "b"   =>  ok unit, rest "b"
+#   notFollowedByP (charP "a") "no a here"  on "ab"  =>  fail 1:1 no a here
+# Used for "let but not letter", "= but not ===", and "no { after =>".
+let notFollowedByP p msg =
+  Parser (fn inp =>
+    match runP p inp {
+      POk _ _ _ => PFail (errorAt inp msg);
+      PFail _ => POk unit inp noError;
+    });
+
+# lookAheadP :: Parser a -> Parser a     (peek: run p but eat nothing)
+# lookAheadP p : LOOKAHEAD. Succeeds with p's result only if p would succeed
+#   here, but leaves the input where it was. Fails if p fails.
+#   lookAheadP (charP "a")  on "ab"  =>  ok "a", rest "ab"
+#   lookAheadP (charP "a")  on "b"   =>  fail 1:1 expected 'a'
+let lookAheadP p =
+  Parser (fn inp =>
+    match runP p inp {
+      POk x _ _ => POk x inp noError;
+      PFail e => PFail e;
+    });
+
+# manyTillP :: Parser a -> Parser b -> Parser [a]   (p* up to and including end)
+# manyTillP p end : ZERO OR MORE p, stopping at the first end; end is eaten
+#   but its result is dropped. Fails if the input runs out before end.
+#   grammar: (p)* end    (each p is tried only where end does not match)
+#   manyTillP itemP (textP "*/")  on "ab*/c"  =>  ok ["a", "b"], rest "c"
+#   manyTillP itemP (textP "*/")  on "ab"     =>  fail 1:3 expected '*/'
+# Use it for "read until X", e.g. a /* ... */ comment.
+let manyTillP p end =
+  manyP (notFollowedByP end "unexpected end marker" `thenP` p) `skipAfter` end;
+
+# quietP :: Parser a -> Parser a     (forget p's abandoned-alternative errors)
+# quietP p : run p, but forget the "furthest error" it collected.
+#   Only wsP uses it, so failed whitespace attempts never show up in error messages.
+let quietP p =
+  Parser (fn inp =>
+    match runP p inp {
+      POk x rest _ => POk x rest noError;
+      PFail e => PFail e;
+    });
+
+# eofP :: Parser Unit                (end-of-input check)
+# eofP : succeeds only at the very end of the input.
+#   eofP on ""   =>  ok unit
+#   eofP on "x"  =>  fail 1:1 expected end of input
+let eofP =
+  Parser (fn inp =>
+    if atEnd inp then POk unit inp noError
+    else PFail (errorAt inp "expected end of input"));
+
+# =====================================================================
+# Part 3: Character and literal-text parsers
+# =====================================================================
+
+# satisfyP :: String -> (String -> Bool) -> Parser String
+# satisfyP desc pred : ONE character for which pred is true.
+#   desc is used in the error message ("expected <desc>").
+#   satisfyP "digit" isDigitChar  on "7x"  =>  ok "7", rest "x"
+#   satisfyP "digit" isDigitChar  on "x7"  =>  fail 1:1 expected digit
+let satisfyP desc pred =
+  Parser (fn inp =>
+    match inp {
+      Input src len off _ _ =>
+        if off >= len then
+          PFail (errorAt inp (str_concat "expected " desc))
+        else
+          let c = str_at src off in
+          if pred c then
+            POk c (advanceInput inp c) noError
+          else
+            PFail (errorAt inp (str_concat "expected " desc));
+    });
+
+# charP :: String -> Parser String
+# charP c : exactly the character c.
+#   charP "a"  on "abc"  =>  ok "a", rest "bc"
+#   charP "a"  on "xyz"  =>  fail 1:1 expected 'a'
+let charP c =
+  satisfyP (str_join ["'", c, "'"]) (fn d => d == c);
+
+# itemP :: Parser String
+# itemP : ANY one character. Fails only at the end of the input.
+#   itemP  on "ab"  =>  ok "a", rest "b"
+#   itemP  on ""    =>  fail 1:1 expected any character
+let itemP =
+  satisfyP "any character" (fn _ => true);
+
+# oneOfP :: [String] -> Parser String
+# oneOfP cs : one character that IS in cs.
+#   oneOfP ["'", "\""]  on "'hi'"  =>  ok "'", rest "hi'"
+#   oneOfP ["a", "b"]   on "c"     =>  fail 1:1 expected one of 'a', 'b'
+let oneOfP cs =
+  satisfyP (str_concat "one of " (quoteChars cs)) (fn c => listContainsString c cs);
+
+# noneOfP :: [String] -> Parser String
+# noneOfP cs : one character that is NOT in cs (fails at the end of the input).
+#   noneOfP ["\n"]  on "ab"   =>  ok "a", rest "b"
+#   noneOfP ["a"]   on "abc"  =>  fail 1:1 expected any character except 'a'
+let noneOfP cs =
+  satisfyP (str_concat "any character except " (quoteChars cs))
+    (fn c => if listContainsString c cs then false else true);
+
+# advanceText :: Input -> String -> Input   (move past every character of s)
+# advanceText inp s : move the cursor past every character of s
+#   (one advanceInput per character, so line/column stay right).
+let advanceText inp s =
+  letrec go i cur =
+    if i >= str_len s then cur else go (i + 1) (advanceInput cur (str_at s i))
+  in
+    go 0 inp;
+
+# textP :: String -> Parser String    (exact literal text)
+# textP s : exactly the text s (all characters, in order).
+#   textP "==="  on "=== 1"  =>  ok "===", rest " 1"     (spaces are NOT skipped)
+let textP s =
+  Parser (fn inp =>
+    match inp {
+      Input src len off _ _ =>
+        if off + str_len s <= len then
+          (if str_slice src off (off + str_len s) == s then
+             POk s (advanceText inp s) noError
+           else
+             PFail (errorAt inp (str_join ["expected '", s, "'"])))
+        else
+          PFail (errorAt inp (str_join ["expected '", s, "'"]));
+    });
+
+# Character classes: isDigitChar and isLetterChar are in util.kl.
+# digitP :: Parser String
+# digitP : one digit 0-9 (no spaces skipped).
+#   digitP  on "7x"  =>  ok "7", rest "x"
+#   digitP  on "x7"  =>  fail 1:1 expected digit
+let digitP =
+  satisfyP "digit" isDigitChar;
+
+# isIdentStart :: String -> Bool
+let isIdentStart c =
+  isLetterChar c || (c == "_");
+
+# isIdentChar :: String -> Bool
+let isIdentChar c =
+  isIdentStart c || isDigitChar c;
+
+# =====================================================================
+# Part 4: Whitespace, comments, and tokens
+# =====================================================================
+
+# lineCommentP :: Parser Unit     "//" up to (not including) the line break
+# lineCommentP : a // comment, up to but NOT including the line break.
+#   lineCommentP on "// hi\nx"  =>  ok unit, rest "\nx"
+let lineCommentP =
+  do (bindP) {
+    textP "//";
+    manyP (satisfyP "comment text" (fn c => (c != "\n") && (c != "\r")));
+    pureP unit
+  };
+
+# wsP :: Parser Unit   spaces, tabs, line breaks and // comments
+# wsP : SKIP all spaces, tabs, line breaks and // comments. Never fails.
+#   wsP on "  // c\n  x"  =>  ok unit, rest "x"
+#   wsP on "x"            =>  ok unit, rest "x"       (nothing to skip is fine)
+let wsP =
+  quietP
+    (mapP (fn _ => unit)
+      (manyP
+        (orP
+          (mapP (fn _ => unit)
+            (satisfyP "whitespace" (fn c => (c == " ") || (c == "\t") || (c == "\n") || (c == "\r"))))
+          lineCommentP)));
+
+# lexeme :: Parser a -> Parser a   (p, then skip trailing whitespace/comments)
+# lexeme p : run p, then skip the whitespace/comments AFTER it.
+#   This is why the grammar never mentions spaces: every token parser
+#   (symbolP, operatorP, keywordP, identifierP, numberP, stringP) is a lexeme,
+#   so each token cleans up the spaces behind itself.
+#   lexeme (textP "let")  on "let   x"  =>  ok "let", rest "x"
+#   (Spaces BEFORE the very first token are skipped once, by programP.)
+let lexeme p =
+  p `skipAfter` wsP;
+
+# symbolP :: String -> Parser String   punctuation such as ( ) { } : ; , .
+# symbolP s : punctuation such as ( ) { } : ; , .  then skip spaces.
+#   symbolP "("  on "(  x"  =>  ok "(", rest "x"
+let symbolP s =
+  lexeme (textP s);
+
+# operatorP :: String -> Parser String
+# operatorP s : an operator, then skip spaces, but ONLY if it is the whole
+#   operator (longest match). "=" refuses to be the start of "===" or "=>",
+#   and "<" refuses to be the start of "<=".
+#   operatorP "="  on "= 1"    =>  ok "=", rest "1"
+#   operatorP "="  on "=== 1"  =>  fail 1:2 '=' is not a complete operator here
+#   operatorP "="  on "=> x"   =>  fail 1:2 '=' is not a complete operator here
+let operatorP text =
+  let forbidden =
+    if text == "=" then ["=", ">"]
+    else if (text == "<") || (text == ">") || (text == "===") || (text == "!==") || (text == "!") then ["="]
+    else []
+  in
+    lexeme
+      (textP text `skipAfter`
+        (notFollowedByP
+          (satisfyP "operator character" (fn c => listContainsString c forbidden))
+          (str_join ["'", text, "' is not a complete operator here"])));
+
+# reservedWords :: [String]
+# reservedWords: cannot be identifiers, parameter names, or field names.
+#   (A twist that adds a keyword, like `for` or `const`, adds it here.)
+let reservedWords =
+  ["let", "if", "else", "while", "true", "false", "null", "number", "boolean", "string"];
+
+# isReserved :: String -> Bool
+let isReserved w =
+  listContainsString w reservedWords;
+
+# identRawP :: Parser String   [A-Za-z_][A-Za-z0-9_]*  (no whitespace skipping)
+# identRawP : [A-Za-z_][A-Za-z0-9_]*   (does NOT skip spaces after)
+#   identRawP  on "x1 = 2"  =>  ok "x1", rest " = 2"
+let identRawP =
+  do (bindP) {
+    let! c = satisfyP "identifier" isIdentStart;
+    let! cs = manyP (satisfyP "identifier character" isIdentChar);
+    pureP (str_join (c :: cs))
+  };
+
+# keywordP :: String -> Parser String
+# keywordP w : the word w, NOT followed by more identifier characters,
+#   then skip spaces. That boundary check is why "letter" is not "let".
+#   keywordP "let"  on "let x"   =>  ok "let", rest "x"
+#   keywordP "let"  on "letter"  =>  fail 1:4 expected 'let'
+let keywordP w =
+  lexeme
+    (textP w `skipAfter`
+      (notFollowedByP (satisfyP "identifier character" isIdentChar)
+        (str_join ["expected '", w, "'"])));
+
+# identifierP :: Parser String   an identifier that is not a reserved word
+# identifierP : an identifier that is NOT a reserved word, then skip spaces.
+#   identifierP  on "count = 1"  =>  ok "count", rest "= 1"
+#   identifierP  on "while (x)"  =>  fail 1:1 reserved word 'while' cannot be used as an identifier
+let identifierP =
+  lexeme
+    (Parser (fn inp =>
+      match runP identRawP inp {
+        PFail e => PFail e;
+        POk name rest e =>
+          if isReserved name then
+            PFail (errorAt inp (str_join ["reserved word '", name, "' cannot be used as an identifier"]))
+          else
+            POk name rest e;
+      }));
+
+# =====================================================================
+# Part 5: Literals
+# =====================================================================
+
+# string_to_float requires finite decimal text. In KLang's binary64 Float,
+# the first positive integer that rounds to infinity is 2^1024 - 2^970.
+# This cutoff is integral, so the significant whole digits decide overflow.
+# floatOverflowBoundary :: String
+let floatOverflowBoundary =
+  str_join [
+    "179769313486231580793728971405303415079934132710037826936173778980444968292764",
+    "750946649017977587207096330286416692887910946555547851940402630657488671505820",
+    "681908902000708383676273854845817711531764475730270069855571366959622842914819",
+    "860834936475292719074168444365510704342711559699508093042880177904174497792"
+  ];
+
+# dropLeadingZeros :: [String] -> [String]
+letrec dropLeadingZeros digits =
+  match digits {
+    [] => [];
+    d :: rest => if d == "0" then dropLeadingZeros rest else digits;
+  };
+
+# finiteDecimalWhole :: [String] -> Bool
+let finiteDecimalWhole whole =
+  let significant = str_join (dropLeadingZeros whole) in
+  if str_len significant < str_len floatOverflowBoundary then true
+  else if str_len significant > str_len floatOverflowBoundary then false
+  else str_compare significant floatOverflowBoundary < 0;
+
+# numberRawP :: Parser Float     [0-9]+(\.[0-9]+)?
+# numberRawP : [0-9]+(\.[0-9]+)?  as a Float (no spaces skipped).
+#   numberRawP  on "3.25;"  =>  ok 3.25, rest ";"
+#   A leading minus is NOT part of the number: -5 is the unary operator - applied to 5.
+let numberRawP =
+  Parser (fn inp =>
+    runP
+      (do (bindP) {
+        let! whole = someP (satisfyP "digit" isDigitChar);
+        let! frac = optionP (charP "." `thenP` (someP (satisfyP "digit" isDigitChar)));
+        if finiteDecimalWhole whole then
+          pureP
+            (string_to_float
+              (match frac {
+                 None => str_concat (str_join whole) ".0";
+                 Some ds => str_join [str_join whole, ".", str_join ds];
+               }))
+        else
+          Parser (fn _ => PFail (errorAt inp "numeric literal does not denote a finite number"))
+      })
+      inp);
+
+# numberP :: Parser Expr   (rejects literals that overflow to infinity)
+# numberP : a number literal as an Expr, then skip spaces.
+#   numberP  on "42 ;"  =>  ok ENum 42, rest ";"
+#   Rejects literals so long they overflow to infinity.
+let numberP =
+  lexeme
+    (Parser (fn inp =>
+      match runP numberRawP inp {
+        PFail e => PFail e;
+        POk n rest e =>
+          if isFiniteFloat n then POk (ENum n) rest e
+          else PFail (errorAt inp "numeric literal does not denote a finite number");
+      }));
+
+# escapeChar :: String -> Option String   (the character after a backslash)
+let escapeChar d =
+  if d == "\"" then Some "\""
+  else if d == "\\" then Some "\\"
+  else if d == "n" then Some "\n"
+  else if d == "r" then Some "\r"
+  else if d == "t" then Some "\t"
+  else None;
+
+# stringBody :: Input -> Input -> [String] -> Reply String
+# stringBody : the loop that reads a string's characters after the opening quote.
+#   Decodes \" \\ \n \r \t, rejects unknown escapes and raw line breaks.
+#   start is the opening quote's position, used for "unterminated" errors.
+letrec stringBody start inp acc =
+  match inp {
+    Input src len off _ _ =>
+      if off >= len then
+        PFail (errorAt start "unterminated string literal")
+      else
+        let c = str_at src off in
+        if c == "\"" then
+          POk (str_join (listReverse acc)) (advanceInput inp c) noError
+        else if (c == "\n") || (c == "\r") then
+          PFail (errorAt inp "unescaped line break in string literal")
+        else if c == "\\" then
+          (if off + 1 >= len then
+             PFail (errorAt start "unterminated string literal")
+           else
+             let d = str_at src (off + 1) in
+             match escapeChar d {
+               None =>
+                 PFail (errorAt inp (str_join ["unknown escape sequence '\\", escapeText d, "'"]));
+               Some decoded =>
+                 stringBody start (advanceInput (advanceInput inp c) d) (decoded :: acc);
+             })
+        else
+          stringBody start (advanceInput inp c) (c :: acc);
+  };
+
+# stringP :: Parser Expr
+# stringP : a "..." string literal as an Expr (contents decoded), then skip spaces.
+#   stringP  on "\"a\\nb\" x"  =>  ok EStr "a<newline>b", rest "x"
+let stringP =
+  lexeme
+    (Parser (fn inp =>
+      match runP (charP "\"") inp {
+        PFail e => PFail e;
+        POk _ rest _ =>
+          match stringBody inp rest [] {
+            PFail e => PFail e;
+            POk s after e => POk (EStr s) after e;
+          };
+      }));
+
+# betweenP :: Parser a -> Parser b -> Parser c -> Parser b
+# betweenP open p close : open, then p, then close; keeps only p's result.
+#   betweenP (charP "(") digitP (charP ")")  on "(7)x"  =>  ok "7", rest "x"
+let betweenP startP valP endP =
+  do (bindP) {
+    startP;
+    let! vals = valP;
+    endP;
+    pureP vals
+  };
+
+# =====================================================================
+# Part 6: Types
+#   Type ::= PrimitiveType | FunctionType | RecordType
+# =====================================================================
+
+# PrimitiveType ::= "number" | "boolean" | "string" | "null"
+# primitiveTypeP :: Parser TypeExpr
+let primitiveTypeP =
+  choiceP [
+    mapP (fn _ => TyNumber) (keywordP "number"),
+    mapP (fn _ => TyBoolean) (keywordP "boolean"),
+    mapP (fn _ => TyString) (keywordP "string"),
+    mapP (fn _ => TyNull) (keywordP "null")
+  ];
+
+# TypeParameter ::= Identifier ":" Type
+# typeParamP :: Parser TypeExpr -> Parser (Pair String TypeExpr)
+let typeParamP ty =
+  do (bindP) {
+    let! name = identifierP;
+    symbolP ":";
+    let! t = ty;
+    pureP (Pair name t)
+  };
+
+# FunctionType ::= "(" TypeParameters? ")" "=>" Type
+# functionTypeP :: Parser TypeExpr -> Parser TypeExpr
+let functionTypeP ty =
+  do (bindP) {
+    symbolP "(";
+    let! params = sepByP (typeParamP ty) (symbolP ",");
+    symbolP ")";
+    operatorP "=>";
+    let! ret = ty;
+    pureP (TyFun params ret)
+  };
+
+# TypeField ::= Identifier ":" Type
+# typeFieldP :: Parser TypeExpr -> Parser (Pair String TypeExpr)
+let typeFieldP ty =
+  do (bindP) {
+    let! name = identifierP;
+    symbolP ":";
+    let! t = ty;
+    pureP (Pair name t)
+  };
+
+# RecordType ::= "{" (TypeField (";" TypeField)* ";"?)? "}"
+# recordTypeP :: Parser TypeExpr -> Parser TypeExpr
+let recordTypeP ty =
+  do (bindP) {
+    symbolP "{";
+    let! fields =
+      orP
+        (do (bindP) {
+           let! fs = sepBy1P (typeFieldP ty) (symbolP ";");
+           optionP (symbolP ";");
+           pureP fs
+         })
+        (pureP []);
+    symbolP "}";
+    pureP (TyRecord fields)
+  };
+
+# typeAt :: Input -> Reply TypeExpr
+# typeAt / typeP: the full Type parser.
+#   Types contain types, e.g. (f: (x: number) => number) => string. So the
+#   sub-parsers get `Parser typeAt` as their `ty` argument: "parse a type here".
+#   typeP  on "(x: number) => string"  =>  ok TyFun [x: number] string
+#   typeP  on "{ a: number; }"         =>  ok TyRecord [a: number]
+letrec typeAt inp =
+  runP
+    (choiceP [
+      primitiveTypeP,
+      functionTypeP (Parser typeAt),
+      recordTypeP (Parser typeAt),
+      failP "expected a type"
+    ])
+    inp;
+
+# typeP :: Parser TypeExpr
+let typeP =
+  Parser typeAt;
+
+# =====================================================================
+# Part 7: Expressions
+#   Each precedence level takes `expr` (the full Expr parser) as an
+#   argument; exprP below ties the recursive knot.
+# =====================================================================
+
+# Parameter ::= Identifier ":" Type
+# paramP :: Parser (Pair String TypeExpr)
+let paramP =
+  do (bindP) {
+    let! name = identifierP;
+    symbolP ":";
+    let! t = typeP;
+    pureP (Pair name t)
+  };
+
+# ArrowFunction ::= "(" Parameters? ")" ":" Type "=>" Expr
+#   A body that is a record literal must be parenthesized.
+#   exprP  on "(x: number): number => x + 1"  =>  ok (fn [x: number] number (+ x 1))
+# arrowP :: Parser Expr -> Parser Expr
+let arrowP expr =
+  do (bindP) {
+    symbolP "(";
+    let! params = sepByP paramP (symbolP ",");
+    symbolP ")";
+    symbolP ":";
+    let! ret = typeP;
+    operatorP "=>";
+    notFollowedByP (textP "{") "an arrow body that is a record literal must be parenthesized";
+    let! body = expr;
+    pureP (EFun params ret body)
+  };
+
+# "(" Expr ")"
+#   exprP  on "(x) * 2"  =>  ok (* x 2)      (the arrow attempt fails at ")", then this runs)
+# parenP :: Parser Expr -> Parser Expr
+let parenP expr =
+  do (bindP) {
+    symbolP "(";
+    let! e = expr;
+    symbolP ")";
+    pureP e
+  };
+
+# RecordField ::= Identifier ":" Expr
+# recordFieldP :: Parser Expr -> Parser (Pair String Expr)
+let recordFieldP expr =
+  do (bindP) {
+    let! name = identifierP;
+    symbolP ":";
+    let! e = expr;
+    pureP (Pair name e)
+  };
+
+# Record ::= "{" (RecordField ("," RecordField)*)? "}"
+#   exprP  on "{ a: 1, b: true }"  =>  ok {a: 1, b: true}
+# recordP :: Parser Expr -> Parser Expr
+let recordP expr =
+  do (bindP) {
+    symbolP "{";
+    let! fields = sepByP (recordFieldP expr) (symbolP ",");
+    symbolP "}";
+    pureP (ERecord fields)
+  };
+
+# Primary ::= ArrowFunction | Number | String | "true" | "false" | "null"
+#           | Identifier | "(" Expr ")" | Record
+#   ArrowFunction is tried before "(" Expr ")"; orP backtracks if it fails.
+# primaryP :: Parser Expr -> Parser Expr
+let primaryP expr =
+  choiceP [
+    arrowP expr,
+    numberP,
+    stringP,
+    mapP (fn _ => EBool true) (keywordP "true"),
+    mapP (fn _ => EBool false) (keywordP "false"),
+    mapP (fn _ => ENull) (keywordP "null"),
+    mapP (fn x => EVar x) identifierP,
+    parenP expr,
+    recordP expr,
+    failP "expected an expression"
+  ];
+
+# Postfix suffixes, applied in source order.
+type Suffix
+  = SufCall [Expr]
+  | SufField String;
+
+# CallSuffix ::= "(" Arguments? ")"
+# callSuffixP :: Parser Expr -> Parser Suffix
+let callSuffixP expr =
+  do (bindP) {
+    symbolP "(";
+    let! args = sepByP expr (symbolP ",");
+    symbolP ")";
+    pureP (SufCall args)
+  };
+
+# FieldSuffix ::= "." Identifier
+# fieldSuffixP :: Parser Suffix
+let fieldSuffixP =
+  do (bindP) {
+    symbolP ".";
+    let! name = identifierP;
+    pureP (SufField name)
+  };
+
+# applySuffix :: Expr -> Suffix -> Expr
+let applySuffix e suffix =
+  match suffix {
+    SufCall args => ECall e args;
+    SufField name => EField e name;
+  };
+
+# Postfix ::= Primary (CallSuffix | FieldSuffix)*
+# postfixP :: Parser Expr -> Parser Expr
+let postfixP expr =
+  do (bindP) {
+    let! base = primaryP expr;
+    let! suffixes = manyP (orP (callSuffixP expr) fieldSuffixP);
+    pureP (listFoldl applySuffix base suffixes)
+  };
+
+# Unary ::= ("!" | "-") Unary | Postfix
+# unaryP :: Parser Expr -> Parser Expr
+letrec unaryP expr =
+  orP
+    (do (bindP) {
+       let! op = orP (mapP (fn _ => OpNeg) (operatorP "-")) (mapP (fn _ => OpNot) (operatorP "!"));
+       let! inner = unaryP expr;
+       pureP (EUnary op inner)
+     })
+    (postfixP expr);
+
+# binOpP :: String -> BinOp -> Parser (Expr -> Expr -> Expr)
+let binOpP text op =
+  mapP (fn _ => fn l => fn r => EBinary op l r) (operatorP text);
+
+# Multiplication ::= Unary (("*" | "/") Unary)*
+# multiplicationP :: Parser Expr -> Parser Expr
+let multiplicationP expr =
+  chainl1 (unaryP expr) (orP (binOpP "*" OpMul) (binOpP "/" OpDiv));
+
+# Addition ::= Multiplication (("+" | "-") Multiplication)*
+# additionP :: Parser Expr -> Parser Expr
+let additionP expr =
+  chainl1 (multiplicationP expr) (orP (binOpP "+" OpAdd) (binOpP "-" OpSub));
+
+# Comparison ::= Addition (("<" | "<=" | ">" | ">=") Addition)*
+# comparisonP :: Parser Expr -> Parser Expr
+let comparisonP expr =
+  chainl1 (additionP expr)
+    (choiceP [binOpP "<=" OpLe, binOpP ">=" OpGe, binOpP "<" OpLt, binOpP ">" OpGt]);
+
+# Equality ::= Comparison (("===" | "!==") Comparison)*
+# equalityP :: Parser Expr -> Parser Expr
+let equalityP expr =
+  chainl1 (comparisonP expr) (orP (binOpP "===" OpEq) (binOpP "!==" OpNeq));
+
+# LogicalAnd ::= Equality ("&&" Equality)*
+# logicalAndP :: Parser Expr -> Parser Expr
+let logicalAndP expr =
+  chainl1 (equalityP expr) (binOpP "&&" OpAnd);
+
+# LogicalOr ::= LogicalAnd ("||" LogicalAnd)*
+# logicalOrP :: Parser Expr -> Parser Expr
+let logicalOrP expr =
+  chainl1 (logicalAndP expr) (binOpP "||" OpOr);
+
+# TWIST  Conditional ::= LogicalOr ("?" Expr ":" Conditional)?
+#   The false branch is another Conditional, so a ? b : c ? d : e
+#   groups as a ? b : (c ? d : e).
+# conditionalP :: Parser Expr -> Parser Expr
+letrec conditionalP expr =
+  do (bindP) {
+    let! c = logicalOrP expr;
+    orP
+      (do (bindP) {
+         symbolP "?";
+         let! a = expr;
+         symbolP ":";
+         let! b = conditionalP expr;
+         pureP (ECond c a b)
+       })
+      (pureP c)
+  };
+
+# Assignment ::= Identifier "=" Assignment | Conditional
+#   Right-associative because the right side is a full Expr (= Assignment).
+#   orP backtracks, so "x" is not committed unless "=" also matches.
+# assignmentP :: Parser Expr -> Parser Expr
+let assignmentP expr =
+  orP
+    (do (bindP) {
+       let! name = identifierP;
+       operatorP "=";
+       let! rhs = expr;
+       pureP (EAssign name rhs)
+     })
+    (conditionalP expr);
+
+# exprAt :: Input -> Reply Expr
+# exprAt / exprP: the knot for the recursive Expr grammar.  Expr ::= Assignment
+#   Expressions contain expressions (in parentheses, call arguments, arrow
+#   bodies), so every level gets `expr` = "parse a whole expression here".
+#   exprP  on "1 + 2 * 3"   =>  ok (+ 1 (* 2 3))         * binds tighter
+#   exprP  on "x = y = 1"   =>  ok (= x (= y 1))         = groups to the right
+#   exprP  on "-f(1).a"     =>  ok (- (. (call f [1]) a)) postfix before unary
+letrec exprAt inp =
+  runP (assignmentP (Parser exprAt)) inp;
+
+# exprP :: Parser Expr
+let exprP =
+  Parser exprAt;
+
+# =====================================================================
+# Part 8: Statements and programs
+# =====================================================================
+
+# stmtsLoop :: Parser Stmt -> Parser a -> String -> Input -> [Stmt] -> Reply [Stmt]
+#   Statement* followed by `close` ("}" or end of input).
+letrec stmtsLoop stmt close closeDesc inp acc =
+  match runP close inp {
+    POk _ rest _ => POk (listReverse acc) rest noError;
+    PFail e1 =>
+      match runP stmt inp {
+        POk s rest _ => stmtsLoop stmt close closeDesc rest (s :: acc);
+        PFail e2 =>
+          if errOffset e2 > errOffset e1 then
+            PFail e2
+          else
+            PFail (errorAt inp (str_concat "expected a statement or " closeDesc));
+      };
+  };
+
+# Block ::= "{" Statement* "}"
+#   stmtP  on "{ let a = 1; }"  =>  ok {(let a 1)}
+# blockP :: Parser Stmt -> Parser Stmt
+let blockP stmt =
+  do (bindP) {
+    symbolP "{";
+    let! body = Parser (fn inp => stmtsLoop stmt (symbolP "}") "'}'" inp []);
+    pureP (SBlock body)
+  };
+
+# LetStmt ::= "let" Identifier TypeAnn? "=" Expr ";"
+# letStmtP :: Parser Stmt
+let letStmtP =
+  do (bindP) {
+    keywordP "let";
+    let! name = identifierP;
+    let! ann = optionP (symbolP ":" `thenP` typeP);
+    operatorP "=";
+    let! init = exprP;
+    symbolP ";";
+    pureP (SLet name ann init)
+  };
+
+# IfStmt ::= "if" "(" Expr ")" Block ("else" Block)?     (no else = else {})
+# ifStmtP :: Parser Stmt -> Parser Stmt
+let ifStmtP stmt =
+  do (bindP) {
+    keywordP "if";
+    symbolP "(";
+    let! cond = exprP;
+    symbolP ")";
+    let! thenBlock = blockP stmt;
+    let! elseOpt = optionP (keywordP "else" `thenP` (blockP stmt));
+    pureP
+      (match elseOpt {
+         None => SIf cond thenBlock (SBlock []);
+         Some elseBlock => SIf cond thenBlock elseBlock;
+       })
+  };
+
+# WhileStmt ::= "while" "(" Expr ")" Block
+# whileStmtP :: Parser Stmt -> Parser Stmt
+let whileStmtP stmt =
+  do (bindP) {
+    keywordP "while";
+    symbolP "(";
+    let! cond = exprP;
+    symbolP ")";
+    let! body = blockP stmt;
+    pureP (SWhile cond body)
+  };
+
+# ExprStmt ::= Expr ";"    A leading "{" at statement position is a block.
+#   stmtP  on "f(1);"  =>  ok (expr (call f [1]))
+# exprStmtP :: Parser Stmt
+let exprStmtP =
+  do (bindP) {
+    notFollowedByP (textP "{") "expected a statement";
+    let! e = exprP;
+    symbolP ";";
+    pureP (SExpr e)
+  };
+
+# Statement ::= LetStmt | IfStmt | WhileStmt | Block | ExprStmt
+# statementP :: Parser Stmt -> Parser Stmt
+let statementP stmt =
+  choiceP [
+    letStmtP,
+    ifStmtP stmt,
+    whileStmtP stmt,
+    blockP stmt,
+    exprStmtP
+  ];
+
+# stmtAt :: Input -> Reply Stmt
+# stmtAt / stmtP: the full Statement parser (statements contain blocks of statements).
+#   stmtP  on "let x: number = 5;"            =>  ok (let x: number 5)
+#   stmtP  on "if (c) { x = 1; }"             =>  ok (if c {(expr (= x 1))} {})
+#   stmtP  on "while (i < 3) { i = i + 1; }"  =>  ok (while (< i 3) {(expr (= i (+ i 1)))})
+letrec stmtAt inp =
+  runP (statementP (Parser stmtAt)) inp;
+
+# stmtP :: Parser Stmt
+let stmtP =
+  Parser stmtAt;
+
+# Program ::= Statement* EOF     (whitespace/comments allowed before and after)
+# programP :: Parser Program
+let programP =
+  do (bindP) {
+    wsP;
+    let! stmts = Parser (fn inp => stmtsLoop stmtP eofP "end of input" inp []);
+    pureP (Program stmts)
+  };
+
+# parse :: String -> Result Program ParseError
+let parse src =
+  match runP programP (makeInput src) {
+    POk prog _ _ => Ok prog;
+    PFail e => Err e;
+  };
+
+# parseExpr :: String -> Result Expr ParseError   (a lone expression; for tests)
+#   The whole string must be ONE expression (no ";", nothing after):
+#     parseExpr "1 + 2 * 3"  =>  Ok (+ 1 (* 2 3))
+#     parseExpr "1 + 2;"     =>  Err 1:6: expected end of input
+let parseExpr src =
+  match runP (wsP `thenP` (exprP `skipAfter` eofP)) (makeInput src) {
+    POk e _ _ => Ok e;
+    PFail e => Err e;
+  };
+
+# =====================================================================
+# Part 9: Parser debugger and printers (testing helpers, not the parser)
+#   Usage:  let main = printAll [debugParse <printer> <parser> "<input>", ...];
+#   Pick the printer that matches what the parser returns:
+#     Expr -> showExpr / showAST    Stmt -> showStmt    String -> showStr
+#   showStr, showList, paren and printAll are in util.kl.
+# =====================================================================
+
+# debugParse :: (a -> String) -> Parser a -> String -> String
+#   Runs ANY parser (no whitespace skip, no end-of-input check) and shows
+#   what it ate and what it left.
+#     debugParse showExpr exprP "1 + 2 x"    =>  ok (+ 1 2)   rest "x"
+#     debugParse showStr (charP "a") "b"     =>  fail 1:1: expected 'a'
+let debugParse show p src =
+  match runP p (makeInput src) {
+    POk x rest _ =>
+      match rest {
+        Input s len off _ _ =>
+          str_join ["ok ", show x, "   rest \"", str_slice s off len, "\""];
+      };
+    PFail e => str_concat "fail " (showParseError e);
+  };
+
+# rawBinOp :: BinOp -> String       OpAdd  =>  "OpAdd"   (constructor name, not "+")
+let rawBinOp op =
+  match op {
+    OpAdd => "OpAdd"; OpSub => "OpSub"; OpMul => "OpMul"; OpDiv => "OpDiv";
+    OpLt => "OpLt"; OpLe => "OpLe"; OpGt => "OpGt"; OpGe => "OpGe";
+    OpEq => "OpEq"; OpNeq => "OpNeq"; OpAnd => "OpAnd"; OpOr => "OpOr";
+    _ => binOpText op;      # an operator added later (a twist) prints as its symbol
+  };
+
+# showTypeAST :: TypeExpr -> String   e.g. TyFun [Pair "x" TyNumber] TyString
+letrec showTypeAST t =
+  let arg u =
+    match u {
+      TyFun _ _ => paren (showTypeAST u);
+      TyRecord _ => paren (showTypeAST u);
+      _ => showTypeAST u;
+    } in
+  let field f = match f { Pair n u => str_join ["Pair \"", n, "\" ", arg u]; } in
+  match t {
+    TyNumber => "TyNumber";
+    TyBoolean => "TyBoolean";
+    TyString => "TyString";
+    TyNull => "TyNull";
+    TyFun ps r => str_join ["TyFun [", joinWith ", " (listMap field ps), "] ", arg r];
+    TyRecord fs => str_join ["TyRecord [", joinWith ", " (listMap field fs), "]"];
+    _ => showTypeExpr t;    # a type added later (a twist) prints in MiniTS syntax
+  };
+
+# showTypeArg :: TypeExpr -> String
+# showTypeArg: showTypeAST, bracketed only when the type has parts inside it
+#   (the same rule as `arg` inside showTypeAST, for showAST to use)
+let showTypeArg t =
+  match t {
+    TyFun _ _ => paren (showTypeAST t);
+    TyRecord _ => paren (showTypeAST t);
+    _ => showTypeAST t;
+  };
+
+# showAST :: Expr -> String   the AST with its real constructor names
+#   Forms added later by a twist fall back to showExpr (and operators to
+#   binOpText), so a twist never has to edit these debug printers.
+#     debugParse showAST  exprP "x + 1"  =>  ok EBinary OpAdd (EVar "x") (ENum 1.0)   rest ""
+#     debugParse showExpr exprP "x + 1"  =>  ok (+ x 1)   rest ""
+letrec showAST e =
+  match e {
+    ENum n => str_concat "ENum " (float_to_string n);
+    EStr s => str_join ["EStr \"", escapeText s, "\""];
+    EBool b => if b then "EBool true" else "EBool false";
+    ENull => "ENull";
+    EVar x => str_join ["EVar \"", x, "\""];
+    EAssign x v => str_join ["EAssign \"", x, "\" ", paren (showAST v)];
+    EUnary op a => str_join ["EUnary ", (match op { OpNeg => "OpNeg"; OpNot => "OpNot"; _ => unOpText op; }), " ", paren (showAST a)];
+    EBinary op a b => str_join ["EBinary ", rawBinOp op, " ", paren (showAST a), " ", paren (showAST b)];
+    EFun ps r body =>
+      str_join ["EFun [",
+                joinWith ", " (listMap (fn p => match p { Pair n t => str_join ["Pair \"", n, "\" ", showTypeArg t]; }) ps),
+                "] ", showTypeArg r, " ", paren (showAST body)];
+    ECall f args => str_join ["ECall ", paren (showAST f), " [", joinWith ", " (listMap showAST args), "]"];
+    EField t name => str_join ["EField ", paren (showAST t), " \"", name, "\""];
+    ERecord fs => str_join ["ERecord [", joinWith ", " (listMap (fn f => match f { Pair n v => str_join ["Pair \"", n, "\" ", paren (showAST v)]; }) fs), "]"];
+    _ => showExpr e;        # an expression form added later (a twist) prints as an s-expression
+  };
+
+# Try every printer: uncomment, then run parser.kl on its own.
+# let main =
+#   printAll [
+#     debugParse showExpr exprP "x + 1 * 2",
+#     debugParse showAST exprP "x + 1 * 2",
+#     debugParse showAST exprP "(a: number): string => f(a).b",
+#     debugParse showStmt stmtP "let x: number = 1;",
+#     debugParse showProgram programP "let x = 1; x = x + 1;",
+#     debugParse showTypeExpr typeP "(x: number) => { a: string }",
+#     debugParse showTypeAST typeP "(x: number) => { a: string }",
+#     debugParse showStr identifierP "foo bar",
+#     debugParse (showList showStr) (manyP (charP "a")) "aab",
+#     debugParse showStmt stmtP "x = 1 +;"
+#   ];
